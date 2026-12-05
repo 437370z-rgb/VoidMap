@@ -1,3 +1,4 @@
--- Keep the level extension available so it can react when the custom level loads.
-setExtensionUnloadMode("level69", "manual")
-loadManualUnloadExtensions()
+-- Executed by core/modmanager.lua once the mod is mounted.
+-- 'manual' keeps the extension loaded across level changes; the mod manager
+-- loads every 'manual' extension itself right after the modScripts.
+setExtensionUnloadMode('level69', 'manual')

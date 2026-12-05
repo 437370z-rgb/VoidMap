@@ -1,5 +1,4 @@
-{"name":"cloud","class":"SimGroup","__parent":"LevelObjects"}
 {"name":"infos","class":"SimGroup","__parent":"LevelObjects"}
-{"name":"sky","class":"SimGroup","__parent":"LevelObjects"}
 {"name":"time","class":"SimGroup","__parent":"LevelObjects"}
-{"name":"theTerrain","class":"TerrainBlock","__parent":"LevelObjects","position":[-512,-512,0],"terrainFile":"/levels/level_69/terrain.ter","squareSize":1,"maxHeight":100}
+{"name":"sky","class":"SimGroup","__parent":"LevelObjects"}
+{"name":"cloud","class":"SimGroup","__parent":"LevelObjects"}
