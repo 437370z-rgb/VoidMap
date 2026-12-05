@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.6.0"
+local MOD_VERSION = "0.6.1"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -42,6 +42,12 @@ local CFG = {
   -- Человек может поехать в любую сторону сам, поэтому асимметрия 8/2 не имела
   -- смысла. Одно число = сколько чанков держим и вперёд, и назад.
   chunksEachSide = 8,
+  -- УБРАТЬ ПРЯМЫЕ УЧАСТКИ (просьба для дрифт-практики).
+  -- Длинные прямые чанки (до 400 м) - это 99% времени "руль прямо".
+  -- При включении: прямая секция сразу получает изгиб, а длина чанка
+  -- ограничивается так, чтобы даже прямая не тянулась дольше noStraightMaxLen.
+  noStraights = false,
+  noStraightMaxLen = 80,   -- м: максимум прямой при включённой галочке
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
 
   -- дорога (профиль зафиксирован 1:1 по Potato Forest — 9 м асфальт)
@@ -172,6 +178,20 @@ local function pickChunkLength(idx, direction)
     if d < bestD then bestD, best = d, v end
   end
   if mad < 0.15 and n < 0.2 then best = SETTINGS.baseChunkLength end
+  -- При "убрать прямые" не даём чанку быть длиннее лимита: иначе одна
+  -- пологая дуга на 400 м всё равно воспринимается как прямая.
+  if SETTINGS.noStraights then
+    local lim = tonumber(SETTINGS.noStraightMaxLen) or 80
+    if best > lim then
+      -- округляем вниз к ближайшему "красивому" значению
+      local nice = {15, 25, 50, 100, 150, 200, 250, 300, 400}
+      local pick = 15
+      for _, v in ipairs(nice) do
+        if v <= lim and v > pick then pick = v end
+      end
+      best = pick
+    end
+  end
   return best
 end
 
@@ -180,15 +200,21 @@ local function pickTurnType(idx, length, direction)
   local n = SETTINGS.noise/10
   -- С ростом шума вероятность прямых падает, поворотов растёт
   local r = hash(idx*7.93 + direction*31.3)
+  local tt
   if r > lerp(0.92, 0.25, n) then
     -- особое "событие": S или шпилька
-    if hash(idx*11.1) > 0.55 then return 3 end
-    return 4
+    tt = (hash(idx*11.1) > 0.55) and 3 or 4
+  elseif r > lerp(0.55, 0.05, n) then
+    tt = (hash(idx*5.37) > 0.5) and 1 or 2
+  else
+    tt = 0
   end
-  if r > lerp(0.55, 0.05, n) then
-    return (hash(idx*5.37) > 0.5) and 1 or 2
+  -- УБРАТЬ ПРЯМЫЕ: даже там, где профиль говорит "прямая", ставим пологую дугу.
+  -- Галочка в UI. Иначе дрифтовать негде: 15% чанков прямые, но они длинные.
+  if tt == 0 and SETTINGS.noStraights then
+    tt = (hash(idx*23.7 + direction*5.5) > 0.5) and 1 or 2
   end
-  return 0
+  return tt
 end
 
 -- Максимальная кривизна (рад/м) для типа и длины при данном радиусе
@@ -1190,6 +1216,7 @@ end
 local NEEDS_REBUILD = {
   noise = true, insanity = true, hillHeight = true, hillFrequency = true,
   chunksEachSide = true, treeDensity = true,
+  noStraights = true, noStraightMaxLen = true,
 }
 local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
 local LIVE_TREES = { lodDistance = true }
@@ -1267,6 +1294,18 @@ local function renderSettingsContents()
   im.Separator()
   sliderInt("treeDensity", "Плотность деревьев", 0, 10)
   sliderInt("chunksEachSide", "Чанков в каждую сторону", 2, 16)
+
+  im.Separator()
+  -- ГАЛОЧКА ДЛЯ ДРИФТА: убрать прямые участки.
+  local chk = im.BoolPtr(SETTINGS.noStraights and 1 or 0)
+  if im.Checkbox("Убрать прямые участки", chk) then
+    SETTINGS.noStraights = (chk[0] == 1)
+    settingsDirty = true
+    settingsChangedAt = os.clock()
+  end
+  if SETTINGS.noStraights then
+    sliderInt("noStraightMaxLen", "Макс. длина прямой (м)", 25, 200)
+  end
 end
 
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
@@ -1457,6 +1496,50 @@ function M.setupEnvironment()
 end
 
 local autoStartTried = false
+-- ============================================================
+-- ХОТКЕИ ЧЕРЕЗ IMGUI (не зависят от inputmap-файлов)
+-- ============================================================
+local _hkRegen = -1e9
+local function pollHotkeys()
+  local im = IM()
+  if not im or not im.IsKeyPressed then return end
+  -- ВАЖНО: IMGUI-флаг пишется как im.ImGuiKey_Ctrl, а в старых сборках его нет.
+  -- Поэтому Ctrl проверяем мягко: если константы нет - не требуем её.
+  local function key(name)
+    local id = im[name]
+    if id == nil then return false end
+    local ok, r = pcall(im.IsKeyPressed, id)
+    return ok and r and true or false
+  end
+  local function down(name)
+    local id = im[name]
+    if id == nil then return false end
+    if not im.IsKeyDown then return false end
+    local ok, r = pcall(im.IsKeyDown, id)
+    return ok and r and true or false
+  end
+  local ctrlId = im.ImGuiKey_LeftCtrl or im.ImGuiKey_ModCtrl
+  local ctrlDown = false
+  if ctrlId ~= nil and im.IsKeyDown then
+    local ok, r = pcall(im.IsKeyDown, ctrlId)
+    ctrlDown = ok and r and true or false
+  end
+
+  -- Ctrl+R - новая трасса
+  if key("ImGuiKey_R") and ctrlDown then
+    local now = os.clock()
+    if now - _hkRegen >= 1.0 then
+      _hkRegen = now
+      log("I","level69","hotkey ctrl+r -> regenerate")
+      M.regenerate()
+    end
+  end
+  -- Ctrl+U - окно настроек (не Ctrl+Alt: Alt в игре перехватывается меню)
+  if key("ImGuiKey_U") and ctrlDown then
+    M.toggleUI()
+  end
+end
+
 local function update(dtReal, dtSim, dtRaw)
   if not active then
     -- страховка: если хуки миссии не сработали, но мы на своём уровне — стартуем
@@ -1498,6 +1581,16 @@ local function update(dtReal, dtSim, dtRaw)
   -- GUI рисуем ВСЕГДА: пропавший ImGui = юзер не может вернуть трассу
   local okUi, errUi = pcall(renderSettings)
   if not okUi then log("E","level69","renderSettings failed: "..tostring(errUi)) end
+
+  -- ХОТКЕЙ НАПРЯМУЮ ЧЕРЕЗ IMGUI.
+  -- Причина: наш settings/inputmaps/keyboard_level69mod.json игра НЕ ЧИТАЕТ.
+  -- В логе игрок загружает РОВНО три файла inputmap (keyboard.json,
+  -- keyboard.diff, mouse.diff) и наш среди них не появляется ни в одной
+  -- версии мода. Действие level69_new_route зарегистрировано, но ни на что
+  -- не привязано -> "R не работает" через действие.
+  -- ImGui.IsKeyPressed не зависит от inputmap вообще: он читает состояние
+  -- клавиш напрямую из IO. Поэтому этот путь работает всегда.
+  pcall(pollHotkeys)
 end
 
 function M.onExtensionLoaded()
