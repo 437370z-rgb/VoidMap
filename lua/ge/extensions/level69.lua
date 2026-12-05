@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.6.1"
+local MOD_VERSION = "0.4.7"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -18,7 +18,11 @@ local im = ui_imgui
 -- НАСТРОЙКИ (все настраиваются в GUI, сохраняются в SETTINGS)
 -- ============================================================
 local CFG = {
+  -- Сид трассы. При каждом ЗАХОДЕ В МИР выбирается новый (см. M.start),
+  -- иначе карта была всегда одна и та же: 69001 был жёстко зашит,
+  -- а math.randomseed никто не вызывал.
   seed = 69001,
+  newSeedOnStart = true,   -- false = всегда эта же карта (для отладки)
 
   -- чанки
   minChunkLength = 50,
@@ -994,6 +998,7 @@ end
 
 local function renderSettingsContents()
   im.Text("level-69: бесконечная дорога. Жми R — новая трасса.")
+  im.Text("Сид трассы: "..tostring(SETTINGS.seed))
   im.Separator()
   im.Text("СЛОЖНОСТЬ")
   sliderInt("noise", "Шум (0..10)", 0, 10)
@@ -1099,10 +1104,22 @@ function M.start()
     log("E","level69","MissionGroup not found")
     return false
   end
+  -- НОВЫЙ СИД НА КАЖДЫЙ ЗАХОД В МИР.
+  -- Раньше seed = 69001 был зашит в коде, поэтому карта при каждом запуске
+  -- была ОДНА И ТА ЖЕ. Плюс math.randomseed ни разу не вызывался, так что
+  -- и math.random() выдавал одинаковую последовательность после перезапуска.
+  if SETTINGS.newSeedOnStart then
+    local t = os.time and os.time() or 0
+    local c = math.floor((os.clock() or 0) * 1000000)
+    math.randomseed(t + c)
+    SETTINGS.seed = math.random(1, 2147483646)
+    log("I","level69","new seed: "..tostring(SETTINGS.seed))
+  end
+
   M.setupEnvironment()
   rebuild()
   local n = 0; for _ in pairs(chunks) do n = n + 1 end
-  log("I","level69","started v"..MOD_VERSION.."; chunks="..tostring(n))
+  log("I","level69","started v"..MOD_VERSION.."; seed="..tostring(SETTINGS.seed).."; chunks="..tostring(n))
   return true
 end
 
