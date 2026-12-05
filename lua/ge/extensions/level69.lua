@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.2"
+local MOD_VERSION = "0.4.3"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -42,6 +42,7 @@ local CFG = {
   -- мир
   treeDensity = 8,         -- 0..10 плотность деревьев у дороги
   lodDistance = 120,       -- дальше этого — билборды вместо 3D-мешей
+  treeWall = true,         -- стена леса за деревьями
   fogVisibility = 500.0,   -- дальность тумана (м)
   timeOfDay = 19.0,        -- час суток по умолчанию
 
@@ -377,11 +378,14 @@ local PROFILE = {
 -- порядок вершин, если она смотрит вниз. Так лента видна при любом
 -- направлении пути — и вперёд (heading≈0), и назад (heading≈pi).
 local function triUp(mesh, a, b, c)
+  -- BeamNG: лицевая сторона — CW при взгляде СВЕРХУ, т.е. nz < 0.
+  -- (эталон BeamNG.Earth: for a=(i,j), b=(i+1,j), c=(i,j+1) use (a,c,b))
+  -- Если nz > 0 — треугольник смотрит ВНИЗ, его нужно перевернуть.
   local va, vb, vc = mesh.verts[a+1], mesh.verts[b+1], mesh.verts[c+1]
-  local ux, uy, uz = vb.x-va.x, vb.y-va.y, vb.z-va.z
-  local vx, vy, vz = vc.x-va.x, vc.y-va.y, vc.z-va.z
-  local nz = ux*vy - uy*vx          -- Z-компонента нормали
-  if nz >= 0 then
+  local ux, uy = vb.x-va.x, vb.y-va.y
+  local vx, vy = vc.x-va.x, vc.y-va.y
+  local nz = ux*vy - uy*vx
+  if nz <= 0 then
     mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
     mesh.faces[#mesh.faces+1] = {v=b,u=b,n=b}
     mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
@@ -611,6 +615,50 @@ local function samplePath(s0, s1)
   return out
 end
 
+-- СТЕНА ЛЕСА (treewall): вертикальный занавес из текстуры TreeWall
+-- (та самая "плоская стена" Potato Forest) — ставится за деревьями,
+-- полностью закрывает горизонт, чтобы не было видно пустоты.
+local function meshForTreeWall(samples, side)
+  local mesh = newMesh("level69_treewall")
+  local h = PROFILE.asphaltHalf
+  local wallOff = h + PROFILE.shoulderW + PROFILE.flatGrassW - 2.0
+  local wallH = 26.0
+  local rows = {}
+  local function worldTangent(i)
+    local a = samples[math.max(1, i-1)]
+    local b = samples[math.min(#samples, i+1)]
+    local tx, ty = b.x-a.x, b.y-a.y
+    local l = math.sqrt(tx*tx+ty*ty); if l < 1e-6 then tx,ty,l = 0,1,1 end
+    tx, ty = tx/l, ty/l
+    return {x=ty, y=-tx, z=0}, tx, ty
+  end
+  for i, p in ipairs(samples) do
+    local right, tx, ty = worldTangent(i)
+    local off = side*wallOff
+    local bx = p.x + right.x*off
+    local by = p.y + right.y*off
+    local bz = p.z - PROFILE.shoulderDrop
+    rows[i] = {
+      bx=bx, by=by, bz=bz, s=p.s,
+      -- нормаль стены смотрит на дорогу (к центру)
+      nx = -side*right.x, ny = -side*right.y,
+    }
+  end
+  for i = 1, #rows-1 do
+    local A, B = rows[i], rows[i+1]
+    local n = {x=A.nx, y=A.ny, z=0}
+    local a0 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz},       0, A.s/22, n)
+    local a1 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz+wallH}, 0, A.s/22 + wallH/22, n)
+    local b1 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz+wallH}, 1, B.s/22 + wallH/22, n)
+    local b0 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz},       1, B.s/22, n)
+    -- стена вертикальная: материал doubleSided, порядок не критичен
+    tri(mesh, a0, b1, a1)
+    tri(mesh, a0, b0, b1)
+  end
+  if #mesh.verts == 0 then return nil end
+  return mesh
+end
+
 -- ============================================================
 -- ЧАНКИ
 -- ============================================================
@@ -645,7 +693,15 @@ local function buildChunk(index, s0, s1)
   meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain")
   meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain")
 
-  -- деревья/стена леса с двух сторон
+  -- СТЕНА ЛЕСА с двух сторон (закрывает горизонт)
+  if SETTINGS.treeWall ~= false then
+    local w1 = meshForTreeWall(samples, -1)
+    local w2 = meshForTreeWall(samples,  1)
+    if w1 then meshes[#meshes+1] = w1 end
+    if w2 then meshes[#meshes+1] = w2 end
+  end
+
+  -- деревья перед стеной
   if SETTINGS.treeDensity > 0 then
     local t1 = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
     local t2 = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
