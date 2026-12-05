@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.7"
+local MOD_VERSION = "0.4.8"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -48,7 +48,7 @@ local CFG = {
   lodDistance = 120,       -- дальше этого — билборды вместо 3D-мешей
   treeWall = true,         -- стена леса за деревьями
   fogVisibility = 500.0,   -- дальность тумана (м)
-  timeOfDay = 19.0,        -- час суток по умолчанию
+  timeOfDay = 18.35,      -- 18:21 (юзер просил именно это)
 
   -- защита
   minTurnRadius = 40.0,    -- минимальный радиус поворота (м), физически проходимый
@@ -810,6 +810,10 @@ local function buildChunk(index, s0, s1)
   if #vm > 0 then
     local vo = spawnObject("level69_vis_"..tostring(index))
     vo:createMesh({ vm })
+    -- ДЕРЕВЬЯ И СТЕНА — НЕ ТАКТИЛЬНЫ (см. reloadCollisionNoTrees ниже).
+    -- ProceduralMesh не имеет поля collisionType, поэтому единственный путь —
+    -- спрятать объект на время пересборки физики и сразу показать обратно.
+    vo.collisionFree = true
     chunks[index].visObject = vo
   end
   collisionDirty = true
@@ -898,6 +902,30 @@ local function chunkRange(i)
   end
 end
 
+-- ПЕРЕСБОРКА КОЛЛИЗИИ БЕЗ ДЕРЕВЬЕВ.
+-- BeamNG строит статическую коллизию ТОЛЬКО из ВИДИМЫХ объектов
+-- (be:reloadCollision не видит скрытые). ProceduralMesh поля collisionType
+-- не имеет, поэтому прячем все визуальные объекты с деревьями/стеной,
+-- пересобираем физику (там остаётся только дорога с обочинами и газоном),
+-- и сразу показываем деревья обратно.
+-- Итог: деревья и стена леса видны, но НЕ имеют коллизии — машина
+-- проезжает сквозь них, не цепляясь за хитбокс.
+local function reloadCollisionNoTrees()
+  if not (be and be.reloadCollision) then return end
+  local hidden = {}
+  for _, c in pairs(chunks) do
+    local vo = c.visObject
+    if vo and vo.collisionFree then
+      pcall(function() vo:setField('isRenderEnabled', 0, 'false') end)
+      hidden[#hidden+1] = vo
+    end
+  end
+  pcall(function() be:reloadCollision() end)
+  for _, vo in ipairs(hidden) do
+    pcall(function() vo:setField('isRenderEnabled', 0, 'true') end)
+  end
+end
+
 local function streamAndTrim()
   local s = playerS()
 
@@ -924,7 +952,7 @@ local function streamAndTrim()
     i = i + 1
     if i > 400 then break end
   end
-  if built > 0 and be and be.reloadCollision ~= nil then be:reloadCollision() end
+  if built > 0 then reloadCollisionNoTrees() end
 
   -- удаляем только то, что осталось далеко позади/впереди и не является базой
   for i, c in pairs(chunks) do
@@ -971,7 +999,7 @@ local function rebuild()
     buildChunk(-k-1, s0, s1)
     k = k + 1
   end
-  if be and be.reloadCollision ~= nil then be:reloadCollision() end
+  reloadCollisionNoTrees()
   collisionDirty = false
 end
 
@@ -998,7 +1026,40 @@ end
 
 local function renderSettingsContents()
   im.Text("level-69: бесконечная дорога. Жми R — новая трасса.")
-  im.Text("Сид трассы: "..tostring(SETTINGS.seed))
+  im.Separator()
+  -- СИД: пустая строка = случайный при каждом заходе в мир.
+  -- Вписал число — карта будет ровно эта (1 .. 2147483646).
+  im.Text("СИД ТРАССЫ  (1 .. 2147483646)")
+  -- Поле ввода числа. Пусто = случайный сид при каждом заходе в мир.
+  -- Промахи стрелками +-1 / +-1000 не дают выйти за допустимые границы.
+  local MINSEED, MAXSEED = 1, 2147483646
+  local seedTxt = SETTINGS.seedFixed and tostring(SETTINGS.seedFixed) or ""
+  im.Text("Текущий: "..(seedTxt ~= "" and seedTxt or "случайный"))
+  if im.Button("Случ.") then
+    SETTINGS.seedFixed = nil
+    M.regenerate(math.random(MINSEED, MAXSEED))
+  end
+  im.SameLine()
+  if im.Button("-1000") then
+    local v = (SETTINGS.seedFixed or SETTINGS.seed) - 1000
+    if v < MINSEED then v = MINSEED end
+    SETTINGS.seedFixed = v
+  end
+  im.SameLine()
+  if im.Button("+1000") then
+    local v = (SETTINGS.seedFixed or SETTINGS.seed) + 1000
+    if v > MAXSEED then v = MAXSEED end
+    SETTINGS.seedFixed = v
+  end
+  im.SameLine()
+  if im.Button("Применить") then
+    local v = tonumber(SETTINGS.seedFixed) or SETTINGS.seed
+    if v < MINSEED then v = MINSEED end
+    if v > MAXSEED then v = MAXSEED end
+    SETTINGS.seed = math.floor(v)
+    M.regenerate(SETTINGS.seed)
+  end
+  im.Text("Крути кнопками, потом жми Применить.")
   im.Separator()
   im.Text("СЛОЖНОСТЬ")
   sliderInt("noise", "Шум (0..10)", 0, 10)
@@ -1021,12 +1082,36 @@ local function renderSettingsContents()
   if im.Button("Новая трасса (R)") then M.regenerate(math.random(1,2147483646)) end
 end
 
+-- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
+-- (ui_apps) или клавишей, объявленной в actions/level69_toggleui.json.
+-- Раньше оно лезло поверх экрана при каждом заходе в мир.
+-- okno: указатель на флаг видимости (ImGui ждёт BoolPtr, не boolean)
+local uiVisible = false
+local uiVisiblePtr = nil
+function M.toggleUI()
+  uiVisible = not uiVisible
+  if uiVisiblePtr then pcall(function() uiVisiblePtr[0] = uiVisible end) end
+end
+
 local function renderSettings()
   if not im then return end -- offline/headless safety
+  if not uiVisiblePtr then uiVisiblePtr = im.BoolPtr(uiVisible) end
+  if not uiVisiblePtr[0] then uiVisible = false; return end
+
   im.SetNextWindowSize(im.ImVec2(380, 520), im.Cond_FirstUseEver)
-  im.Begin("level-69 — настройки", nil, im.WindowFlags_AlwaysAutoResize)
-  local ok, err = pcall(renderSettingsContents)
+  -- p_open = uiVisiblePtr: клик по крестику сам выставит [0]=false
+  local open = im.Begin("level-69 — настройки", uiVisiblePtr, im.WindowFlags_AlwaysAutoResize)
+  if open then
+    local ok, err = pcall(renderSettingsContents)
+    if not ok and err ~= lastSettingsUiError then
+      lastSettingsUiError = err
+      log("E","level69UI",tostring(err))
+    elseif ok then
+      lastSettingsUiError = nil
+    end
+  end
   im.End()
+  uiVisible = uiVisiblePtr[0] and true or false
   if not ok and err ~= lastSettingsUiError then
     lastSettingsUiError = err
     log("E","level69UI",tostring(err))
@@ -1108,7 +1193,11 @@ function M.start()
   -- Раньше seed = 69001 был зашит в коде, поэтому карта при каждом запуске
   -- была ОДНА И ТА ЖЕ. Плюс math.randomseed ни разу не вызывался, так что
   -- и math.random() выдавал одинаковую последовательность после перезапуска.
-  if SETTINGS.newSeedOnStart then
+  if SETTINGS.seedFixed then
+    -- юзер зафиксировал сид в GUI -> всегда эта карта
+    SETTINGS.seed = math.floor(SETTINGS.seedFixed)
+    log("I","level69","fixed seed: "..tostring(SETTINGS.seed))
+  elseif SETTINGS.newSeedOnStart then
     local t = os.time and os.time() or 0
     local c = math.floor((os.clock() or 0) * 1000000)
     math.randomseed(t + c)
@@ -1127,12 +1216,40 @@ function M.stop()
   active = false
   for _, c in pairs(chunks) do if c.object then c.object:delete() end end
   chunks = {}
-  if be and be.reloadCollision and be.reloadCollision ~= nil then be:reloadCollision() end
+  reloadCollisionNoTrees()
+end
+
+-- Телепорт машины на точку новой дороги (после R).
+-- Причина: rebuild() обнуляет путь (pathX[0] = 0,0,15), но машина остаётся
+-- там, где ехала; дороги под ней уже нет -> она падает с высоты.
+-- Юзер видел ровно это: "нажал R -> упал с 3-4 метров".
+local function placeVehicleOnRoad()
+  if not (be and be.getPlayerVehicle) then return false end
+  local veh = be:getPlayerVehicle(0)
+  if not veh then return false end
+  -- ставим на s=0 — начало новой трассы (спавн уровня)
+  local x, y, z = 0, -8, ROAD_BASE_Z + 0.05
+  local ok = pcall(function()
+    -- сброс машины в точку; BeamNG предпочитает setClusterPosRelRot
+    veh:setClusterPosRelRot(-1, vec3(x, y, z), 0, 0, 0, 1)
+  end)
+  if not ok then
+    pcall(function() veh:setPosition(vec3(x, y, z)) end)
+  end
+  pcall(function()
+    if be.resetVehicle and veh.getId then be:resetVehicle(veh:getId()) end
+  end)
+  lastPlayerS = 0
+  return true
 end
 
 function M.regenerate(seed)
   if type(seed) == "number" then SETTINGS.seed = math.floor(seed) end
-  if active then rebuild() end
+  if active then
+    rebuild()
+    -- после пересборки машина оказывается над пустотой -> ставим её на новую дорогу
+    placeVehicleOnRoad()
+  end
 end
 
 function M.getSettings()

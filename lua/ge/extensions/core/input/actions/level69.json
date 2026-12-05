@@ -6,5 +6,13 @@
     "title": "level-69: новая трасса",
     "desc": "Генерирует бесконечную дорогу заново (новая случайная трасса).",
     "onDown": "extensions.level69 and extensions.level69.regenerateByKey and extensions.level69.regenerateByKey()"
+  },
+  "level69_toggleui": {
+    "cat": "game",
+    "order": 901,
+    "ctx": "tlua",
+    "title": "level-69: окно настроек",
+    "desc": "Показать/скрыть панель настроек level-69.",
+    "onDown": "extensions.level69 and extensions.level69.toggleUI and extensions.level69.toggleUI()"
   }
 }
