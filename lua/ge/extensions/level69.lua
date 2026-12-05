@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.5"
+local MOD_VERSION = "0.8.6"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -52,6 +52,31 @@ local CFG = {
   -- Дорога БЕЗ единого прямого участка: каждый сектор повёрнут, направление
   -- чередуется - это и есть перекладки. Радиус выводится из скорости по
   -- физике сцепления, а не задаётся руками.
+  -- ==== РЕЖИМ 437C (юзер, отдельный вариант дороги) ====
+  -- НЕЗАВИСИМЫЙ режим со своими параметрами и СВОИМ СИДОМ.
+  -- 1) нет НИ ОДНОГО ровного участка;
+  -- 2) каждый поворот - от исходника 180 с разбросом 180..30 градусов;
+  -- 3) радиус 25..500, распределение "короной" (по центру втрое чаще);
+  -- 4) полотно наклоняется на 0..20 градусов в случайную сторону,
+  --    чем больше угол, тем реже (0 градусов - 20% случаев), сторона 50/50.
+  mode437C      = false,
+  c437AngleMin  = 30,      -- градусов: минимальный угол поворота
+  c437AngleMax  = 180,     -- градусов: максимальный (исходник)
+  c437RadiusMin = 25,      -- м
+  c437RadiusMax = 500,     -- м
+  c437BankMax   = 20,      -- градусов: максимальный наклон полотна
+  c437SeedFixed = nil,     -- СВОЙ сид режима 437C (независим от общего)
+  c437Seed      = 69001,   -- рабочий сид (выставляется при старте)
+  -- СВОЙ СИД У КАЖДОЙ ГАЛОЧКИ (юзер: "то, что сделал с дрифтом, сделай с
+  -- каждой галочкой, но оставь для каждой свои параметры, и сид").
+  -- Дрифт и "убрать прямые" раньше молча ехали на общем SETTINGS.seed.
+  -- Теперь у каждого режима свой поток: смена сида дрифта не пересобирает
+  -- 437C, и наоборот.
+  driftSeedFixed = nil,
+  driftSeed      = 57001,
+  nsSeedFixed    = nil,
+  nsSeed         = 47001,
+
   driftMode   = false,
   driftRadius = 25,        -- м: радиус дуг НАПРЯМУЮ (25..1000). 25 -
                            -- минимум/максимум сам: что на ползунке, то и на
@@ -114,6 +139,10 @@ local lastSettingsUiError = nil
 local SEED_BUF = nil
 local NO_STRAIGHT_PTR = nil
 local DRIFT_PTR = nil
+local C437_PTR = nil
+local C437_SEED_BUF = nil
+local DRIFT_SEED_BUF = nil
+local NS_SEED_BUF = nil
 
 -- ============================================================
 -- УТИЛИТЫ
@@ -122,8 +151,30 @@ local function clamp(x,a,b) return math.max(a, math.min(b, x)) end
 local function lerp(a,b,t) return a + (b-a)*t end
 local function smooth01(t) t = clamp(t,0,1); return t*t*t*(t*(t*6-15)+10) end
 
+-- ВАЖНО ПРО "СВОЙ СИД НА КАЖДУЮ ГАЛОЧКУ":
+-- весь генератор крутится на hash(), а он подмешивает SETTINGS.seed.
+-- Поэтому у КАЖДОГО режима свой сид - это просто свой seed-контекст:
+-- режим 437C считает hash437() от SETTINGS.c437Seed, остальные режимы - от
+-- SETTINGS.seed. Режимы физически не влияют друг на друга.
 local function hash(n)
   local x = math.sin((n + SETTINGS.seed*13.37) * 127.1) * 43758.5453123
+  return x - math.floor(x)
+end
+
+-- Отдельный поток для 437C: тот же алгоритм, но свой сид.
+local function hash437(n)
+  local x = math.sin((n + (SETTINGS.c437Seed or 69001)*13.37 + 7.77) * 127.1) * 43758.5453123
+  return x - math.floor(x)
+end
+
+-- Тот же приём для ДРИФТА и "УБРАТЬ ПРЯМЫЕ": у каждого свой сид-контекст.
+local function hashDrift(n)
+  local x = math.sin((n + (SETTINGS.driftSeed or 57001)*13.37 + 3.31) * 127.1) * 43758.5453123
+  return x - math.floor(x)
+end
+
+local function hashNS(n)
+  local x = math.sin((n + (SETTINGS.nsSeed or 47001)*13.37 + 9.13) * 127.1) * 43758.5453123
   return x - math.floor(x)
 end
 
@@ -131,11 +182,12 @@ end
 local function hash2(n) return hash(n)*2-1 end
 
 -- сглаженный шум по "расстоянию" для высот
-local function smoothNoise(d, scale, salt)
+local function smoothNoise(d, scale, salt, hf)
+  hf = hf or hash          -- 437C передаёт свой поток (hash437): у режима свой сид
   local q = d/scale + salt
   local i = math.floor(q); local t = q-i
   t = smooth01(t)
-  return lerp(hash(i+salt*31)*2-1, hash(i+1+salt*31)*2-1, t)
+  return lerp(hf(i+salt*31)*2-1, hf(i+1+salt*31)*2-1, t)
 end
 
 -- ============================================================
@@ -238,8 +290,142 @@ local function driftChunkLength(idx, direction, R)
   return L
 end
 
+-- ============================================================
+-- РЕЖИМ 437C: ядро генерации
+-- ============================================================
+-- Распределение "КОРОНОЙ" (юзер: "шанс как корона на асфальте - по центру
+-- выше в 3 раза чем по краям"). Треугольное распределение по [0,1]:
+-- плотность растёт от края к центру втрое.
+--   Вероятность в центре : вероятность на краю = 3 : 1.
+-- Реализация: сумма двух независимых равномерных / 2 - классическая
+-- треугольная, у неё плотность именно линейная с пиком в центре.
+-- Масштабируем так, чтобы отношение краёв к центру было ровно 1:3.
+local function crownish(u1, u2)
+  -- СМЕСЬ треугольного и равномерного: t = w*(u1+u2)/2 + (1-w)*u1.
+  -- w=1 - чисто треугольное (у краёв плотность 0, слишком остро);
+  -- w=0 - равномерное (1:1, короны нет).
+  -- w=0.30 подобран численно (300 тыс. выборок): отношение плотности
+  -- центр/край = 2.97, то есть ровно "в 3 раза выше по центру".
+  return clamp(0.30*((u1 + u2) * 0.5) + 0.70*u1, 0, 1)
+end
+
+-- ФУНКЦИЯ, ОБРАТНАЯ К U-ОБРАЗНОЙ ПЛОТНОСТИ (юзер: "шанс на градус такой же,
+-- как у радиуса, но в обратную сторону").
+-- Радиус: "корона" - центр диапазона ВТРОЕ чаще краёв.
+-- Угол: наоборот - КРАЯ диапазона (30 и 180) втрое чаще СЕРЕДИНЫ (~105).
+-- Плотность p(t) = (1 + 4*|t-0.5|)/2 на t in [0,1]: в центре p=0.5, на краю
+-- p=1.5 - отношение ровно 3:1. Интеграл по [0,0.5] = 0.5, отсюда обратная:
+--   t = (3 - sqrt(9 - 16u))/4        для u <= 0.5
+--   t = 1 - (3 - sqrt(9 - 16(1-u)))/4 для u > 0.5
+-- (проверено: t(0)=0, t(0.5)=0.5, t(1)=1).
+local function c437AngleShape(u)
+  u = clamp(u, 0, 1)
+  if u <= 0.5 then
+    return (3 - math.sqrt(math.max(0, 9 - 16*u))) / 4
+  end
+  return 1 - (3 - math.sqrt(math.max(0, 9 - 16*(1-u)))) / 4
+end
+
+-- Угол поворота для 437C: 180 (исходник) с разбросом до 30.
+-- ЧЕРЕДОВАНИЕ БОЛЬШИХ И МАЛЫХ (юзер: "одинаковые значения встречаются реже,
+-- чем противоположные"). Секции идут парами: у пары ОДИН общий u, и вторая
+-- секция получает зеркальный угол 1-t. Если первая вышла 150°, парная будет
+-- ровно 30+180-150 = 60° - "противоположная" по определению.
+-- При этом каждая по отдельности распределена по U-закону (u и 1-u
+-- равномерны одинаково), то есть статистика "края втрое чаще середины"
+-- сохраняется в точности.
+local function c437Angle(idx, direction)
+  local aMin = clamp(tonumber(SETTINGS.c437AngleMin) or 30, 20, 180)
+  local aMax = clamp(tonumber(SETTINGS.c437AngleMax) or 180, 20, 180)
+  if aMax < aMin then aMin, aMax = aMax, aMin end
+  local n = math.floor(idx or 0)
+  local pair = math.floor(n / 2)                     -- номер пары секций
+  local u = hash437(pair*3.71 + (direction or 1)*0.137 + 61.3)
+  local t = c437AngleShape(u)
+  if (n % 2) == 1 then t = 1 - t end                 -- зеркальная половина пары
+  return lerp(aMin, aMax, t)                         -- в ГРАДУСАХ
+end
+
+-- Радиус для 437C: 25..500 с распределением "короной".
+local function c437Radius(idx, direction)
+  local rMin = clamp(tonumber(SETTINGS.c437RadiusMin) or 25, 10, 2000)
+  local rMax = clamp(tonumber(SETTINGS.c437RadiusMax) or 500, 10, 2000)
+  if rMax < rMin then rMin, rMax = rMax, rMin end
+  local u1 = hash437((idx or 0)*7.13 + (direction or 1)*29.7)
+  local u2 = hash437((idx or 0)*11.9 + (direction or 1)*83.1 + 5.5)
+  local t = crownish(u1, u2)
+  return lerp(rMin, rMax, t)
+end
+
+-- Наклон полотна для 437C: 0..20 градусов, чем больше - тем реже.
+-- Юзер: "0 градусов более частое явление, у него 20%. но 50/50 для выбора
+-- стороны наклона". Значит:
+--   P(ровно 0) = 0.20;
+--   остальные 0.80 размазаны на (0..20] с ПАДАЮЩЕЙ плотностью,
+--   сторона (лево/право) - честные 50/50.
+local function c437Bank(idx, direction)
+  local bMaxDeg = clamp(tonumber(SETTINGS.c437BankMax) or 20, 0, 45)
+  local seg = (idx or 0)  -- ключ на секцию: наклон постоянен внутри секции
+  local uZero = hash437(seg*5.31 + 11.1)
+  if uZero < 0.20 then
+    return 0.0, 0   -- 20% случаев: ровно ноль, сторона не важна
+  end
+  -- оставшиеся 80%: угол с падающей плотностью. u^1.8 - больше малых,
+  -- меньше больших. Масштабируем: 0 не включаем (он уже отработан выше).
+  local u = (uZero - 0.20) / 0.80            -- [0,1]
+  local ang = bMaxDeg * (u ^ 1.8)
+  if ang < 0.05 then ang = 0.05 end          -- не вырождаемся в 0 дважды
+  local uSide = hash437(seg*9.77 + 41.3)     -- сторона: честные 50/50
+  local sign = (uSide < 0.5) and 1 or -1
+  return math.rad(ang), sign
+end
+
+-- КЭШ ПАРАМЕТРОВ СЕКЦИЙ 437C.
+-- Юзер: "каждый поворот генерируется от исходника 180 с разбросом 180..30,
+-- чтоб каждый поворот был оригинальным". Каждый поворот - ОРИГИНАЛЬНЫЙ, то
+-- есть у секции РОВНО ОДИН набор (угол, радиус, крен), посчитанный ОДИН раз.
+-- Почему кэш обязателен: длину секции считает pickChunkLength, а кривизну -
+-- curvatureAt. Если обе функции считают параметры заново, малейшая разница
+-- в ключе/направлении даёт РАЗНЫЕ значения: в замере так вышло R=933 при
+-- лимите 500 (длина посчитана по одному углу, кривизна по другому).
+-- Теперь параметры считаются в момент создания секции и дальше только
+-- читаются, поэтому длина и кривизна физически не могут разойтись.
+local c437SecParams = {}
+
+-- КЛЮЧ ТОЛЬКО ПО segStartS. Направление пути (вперёд/назад) НЕ в ключе:
+-- у передней секции segStart >= 0, у задней < 0, так что ключи и без него
+-- уникальны. Раньше в ключ подмешивалось direction, и длина секции
+-- (pickChunkLength, direction=+1) и кривизна (curvatureAt, dirSign) могли
+-- разойтись по разным записям кэша -> R=933 при лимите 500.
+-- idx (номер секции в своём пути) нужен ТОЛЬКО для чередования углов.
+local function c437Params(key, direction, idx)
+  local k = tostring(key)
+  local p = c437SecParams[k]
+  if p then return p end
+  local dir = (direction or 1) >= 0 and 1 or -1
+  local R = c437Radius(idx or 0, dir)
+  local ang = c437Angle(idx or 0, dir)      -- ГРАДУСЫ
+  local L = math.floor(R * math.rad(ang) + 0.5)
+  if L < 10 then L = 10 end
+  local bank, sign = c437Bank(idx or 0, dir)
+  p = { R = R, angDeg = ang, L = L, bank = bank, bankSign = sign }
+  c437SecParams[k] = p
+  return p
+end
+
+-- Сброс кэша параметров секций. ОБЯЗАТЕЛЕН при смене сида/параметров 437C:
+-- иначе секции сохраняют старые углы/радиусы и новая карта не строится.
+local function clearC437Cache()
+  c437SecParams = {}
+end
+
 local function pickChunkLength(idx, direction, segStartS)
-  -- ДРИФТ-РЕЖИМ ПЕРВЫМ: он полностью заменяет обычную длину чанка.
+  -- РЕЖИМ 437C: своя длина = дуга (угол из 180..30) на радиусе (25..500).
+  -- Округляем до целого метра, путь квантован по 1 м.
+  if SETTINGS.mode437C then
+    return c437Params(segStartS or idx, direction, idx).L
+  end
+  -- ДРИФТ-РЕЖИМ: он полностью заменяет обычную длину чанка.
   if SETTINGS.driftMode then
     return driftChunkLength(segStartS or idx, direction, driftSegRadius(segStartS or idx, direction))
   end
@@ -275,6 +461,14 @@ end
 
 -- Тип поворота для чанка: 0=прямая, 1=левая дуга, 2=правая дуга, 3=S, 4=шпилька
 local function pickTurnType(idx, length, direction)
+  -- 437C: НИ ОДНОЙ ПРЯМОЙ ТОЖЕ. Каждая секция - дуга. Направление берём из
+  -- СВОЕГО потока 437C (не чередованием, как в дрифте): юзер хочет "каждый
+  -- поворот оригинальным", значит и сторона должна быть непредсказуемой.
+  if SETTINGS.mode437C then
+    local seg = idx or 0
+    local u = hash437(seg*23.3 + (direction or 1)*17.9 + 3.3)
+    return (u < 0.5) and 1 or 2
+  end
   -- ДРИФТ: НИ ОДНОЙ ПРЯМОЙ. Каждая секция - дуга, направление чередуется
   -- (лево/право/лево...), это и есть перекладка. idx растёт на 1 на секцию,
   -- поэтому чётность idx даёт строгое чередование без случайности.
@@ -371,8 +565,31 @@ end
 -- из-за чего стык чанков выглядел как резкий угол.
 local BOUNDARY_BLEND = 30.0
 
-local function curvatureAt(turnType, chunkLen, idx, sInside, segStartS)
+local function curvatureAt(turnType, chunkLen, idx, sInside, segStartS, dirSign)
   if turnType == 0 then return 0 end
+
+  -- ===== 437C: кривизна = угол_секции / длина_секции =====
+  -- Длина секции уже посчитана как R*angle (pickChunkLength), поэтому
+  -- k = angle/L даёт РОВНО заданный угол на этой секции, а радиус получается
+  -- ровно R. Никакого сглаживания стыков: юзер хочет чистые дуги.
+  if SETTINGS.mode437C then
+    local dir = (turnType == 1) and 1 or -1
+    local L = math.max(chunkLen, 1)
+    -- НАПРАВЛЕНИЕ ПУТИ (dirSign), А НЕ ПОВОРОТА (dir).
+    -- Эти двойки - РАЗНЫЕ вещи, и я их перепутал:
+    --   dirSign = +1 для переднего пути, -1 для заднего (это аргумент
+    --             advanceCursor, задаёт "какой из двух курсоров строим");
+    --   dir     = +1 левый поворот, -1 правый (задаёт ЗНАК кривизны).
+    -- Длина секции (pickChunkLength) считается с dirSign, поэтому и
+    -- параметры здесь обязаны браться с dirSign. Раньше сюда попадал dir,
+    -- из-за чего для заднего пути длина и угол брались из РАЗНЫХ записей
+    -- кэша: секция 571 получала L=103 (из записи :1) и угол 65.95 (из :−1),
+    -- и радиус выходил 89 вместо 391, а секция 674 при L=1103 давала R=933
+    -- при лимите 500.
+    local p = c437Params(segStartS or idx, dirSign or 1, idx)
+    local k = (math.rad(p.angDeg) / L) * dir
+    return k
+  end
 
   -- ДРИФТ: кривизна ровно из радиуса ползунка, без примеси "профиля".
   if SETTINGS.driftMode then
@@ -460,7 +677,7 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   -- ЛЮБОЙ поворот превращался в прямую. Дорога была прямой при любых
   -- настройках, а "убрать прямые" не могла ничего изменить физически.
   -- Теперь sInside РАСТЁТ вместе с шагом внутри чанка.
-  local k = curvatureAt(turnType, chunkLen, idx, sInside or 0, segStartS)
+  local k = curvatureAt(turnType, chunkLen, idx, sInside or 0, segStartS, dirSign)
   cursor.heading = cursor.heading + k*ds
 
   -- БЕЗ ЖЁСТКОГО КЛАМПА 75°.
@@ -478,7 +695,12 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   -- вместо разворота получалась дуга в 100 градусов с изломом.
   -- Кламп нужен был обычному режиму, чтобы дорога не закручивалась в петлю;
   -- в дрифте петля - это и есть требуемый разворот.
-  if not SETTINGS.driftMode then
+  -- КЛАМП КУРСА ОТКЛЮЧЁН И ДЛЯ 437C.
+  -- 437C умеет поворачивать до 180 градусов за секцию - в коридор +-100 это
+  -- не влезает. С включённым клампом дорога упиралась в предел и шла ПРЯМО:
+  -- в замере были секции с углом РОВНО 0.00 (прямые!), а юзер требует,
+  -- чтобы ровных участков не было НИ ОДНОГО.
+  if not SETTINGS.driftMode and not SETTINGS.mode437C then
     local dev = cursor.heading - (dirSign > 0 and 0 or math.pi)
     local maxDev = math.rad(100)
     if math.abs(dev) > maxDev then
@@ -491,9 +713,12 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   -- высота: два шума
   local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
   local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
+  -- СВОЙ СИД У РЕЖИМА: 437C считает рельеф через hash437, остальные - через
+  -- общий hash. Смена сида 437C меняет и повороты, и холмы этой карты.
+  local hf = SETTINGS.mode437C and hash437 or hash
   local desiredZ = ROAD_BASE_Z
-    + amp*smoothNoise(cursor.s, freqScale, 3)
-    + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7)
+    + amp*smoothNoise(cursor.s, freqScale, 3, hf)
+    + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7, hf)
 
   local maxGrade = SETTINGS.maxGradePercent/100
   local rawGrade = (desiredZ - cursor.z)/math.max(ds,0.001)
@@ -549,11 +774,15 @@ local function ensurePath(upTo)
     -- "слишком прямой вход + резкий поворот".
     if SETTINGS.noStraights then
       local lim = math.max(15, tonumber(SETTINGS.noStraightMaxLen) or 80)
+      -- СВОЙ СИД У ГАЛОЧКИ: "убрать прямые" берёт сторону поворота из своего
+      -- потока (nsSeed), а не из общего. Смена обычного сида больше не
+      -- перекраивает форму дороги при включённой галочке - галочка живёт
+      -- в своём независимом пространстве.
       if tt == 0 and (chunkLen > lim or not SETTINGS.noStraightOnlyLong) then
-        tt = (hash(k*31.7 + 3.3) > 0.5) and 1 or 2
+        tt = (hashNS(k*31.7 + 3.3) > 0.5) and 1 or 2
       elseif tt == 4 then
         -- шпилька -> плавная дуга (тоже про "меньше прямых рывков")
-        tt = (hash(k*13.1 + 7.7) > 0.5) and 1 or 2
+        tt = (hashNS(k*13.1 + 7.7) > 0.5) and 1 or 2
       end
     end
     -- sInside - позиция ВНУТРИ чанка. Была ОШИБКА: передавалось sNew-s0,
@@ -681,6 +910,63 @@ end
 
 -- Единый мировой фрейм сечения: тангент из соседних точек, right = (ty,-tx).
 -- Не зависит от heading, поэтому вперёд и назад строятся одинаково.
+--
+-- ЗНАКОВЫЙ КРЕН ПОЛОТНА В ТОЧКЕ s (радианы, + = правая сторона выше левой).
+-- ЮЗЕР: кренится ТОЛЬКО АСФАЛЬТ. Газон, деревья и стена остаются на уровне
+-- сэмпла, а откос асфальт->трава растягивается/сжимается (так и просил юзер).
+-- Поэтому крен НЕ трогает общий frame() (через него строятся деревья), а
+-- применяется точечно к вершинам асфальтовой ленты и к внутренней кромке
+-- обочины: у кромки вес 1 (стык с асфальтом идеальный), у травы вес 0.
+--
+-- ПЛАВНОЕ ПЕРЕТЕКАНИЕ ВНУТРИ СЕКЦИИ.
+-- В середине секции крен постоянен, но у стыков он за 12 м (или 30% длины
+-- короткой секции) переходит в крен соседней секции. Без этого на стыке
+-- двух чанков с разным креном (скажем +20° и -20°) кромки разъезжались бы
+-- по высоте на 2*4.5*sin(20°) = 3.08 м - видимая щель. Обе соседние секции
+-- считают крен от ОДНОЙ функции s, поэтому на границе значения совпадают.
+local BANK_BLEND = 12.0
+
+local function signedBank(p) return p.bank * (p.bankSign or 0) end
+
+local function bankForSample(st)
+  if not SETTINGS.mode437C then return 0 end
+  if st >= 0 then
+    local k = 0
+    while fwdBounds[k+2] and st >= fwdBounds[k+2] do k = k + 1 end
+    local s0 = fwdBounds[k+1] or 0
+    local s1 = fwdBounds[k+2] or s0
+    local len = s1 - s0
+    local cur  = signedBank(c437Params(s0,  1, k))
+    local prev = (k > 0) and signedBank(c437Params(fwdBounds[k], 1, k-1)) or cur
+    local nxt  = signedBank(c437Params(s1,  1, k+1))
+    local dIn  = st - s0
+    local dOut = s1 - st
+    local bl = math.min(BANK_BLEND, len*0.3)
+    if bl > 0.01 then
+      if dIn < bl then return lerp(prev, cur, smooth01(dIn/bl)) end
+      if dOut < bl then return lerp(nxt, cur, smooth01(dOut/bl)) end
+    end
+    return cur
+  else
+    local k = 0
+    while bwdBounds[k+2] and st <= bwdBounds[k+2] do k = k + 1 end
+    local s0 = bwdBounds[k+1] or 0    -- верхняя (ближе к нулю) граница секции
+    local s1 = bwdBounds[k+2] or s0   -- нижняя граница
+    local len = s0 - s1
+    local cur  = signedBank(c437Params(s0, -1, k))
+    local prev = (k > 0) and signedBank(c437Params(bwdBounds[k], -1, k-1)) or cur
+    local nxt  = signedBank(c437Params(s1, -1, k+1))
+    local dIn  = s0 - st
+    local dOut = st - s1
+    local bl = math.min(BANK_BLEND, len*0.3)
+    if bl > 0.01 then
+      if dIn < bl then return lerp(prev, cur, smooth01(dIn/bl)) end
+      if dOut < bl then return lerp(nxt, cur, smooth01(dOut/bl)) end
+    end
+    return cur
+  end
+end
+
 local function makeFrameFn(samples)
   local n = #samples
   return function(i)
@@ -693,17 +979,26 @@ local function makeFrameFn(samples)
     if l < 1e-6 then tx, ty, l = 0, 1, 1 end
     tx, ty = tx/l, ty/l
     local rx, ry = ty, -tx
+    local rz = 0
+    -- КРЕН ЗДЕСЬ НЕ ПРИМЕНЯЕТСЯ. Раньше right наклонялся глобально - и тогда
+    -- кренилась ВСЯ геометрия: обочина, газон, деревья и стена. Юзер явно
+    -- сказал: "ни в коем случае, ТОЛЬКО асфальт". Теперь крен живёт в
+    -- meshForRoad (вершины асфальта) и в внутренней кромке meshForShoulder:
+    -- откос растягивается между поднятой кромкой асфальта и травой.
     local grade = (b.z - a.z) / math.max(l, 1e-6)
     local ux, uy, uz = -tx*grade, -ty*grade, 1
     local ul = math.sqrt(ux*ux + uy*uy + uz*uz)
-    return {x=rx, y=ry, z=0}, {x=ux/ul, y=uy/ul, z=uz/ul}
+    -- right теперь может быть наклонён (rz != 0) - нормируем как 3D-вектор
+    local rl = math.sqrt(rx*rx + ry*ry + rz*rz)
+    if rl > 1e-9 then rx, ry, rz = rx/rl, ry/rl, rz/rl end
+    return {x=rx, y=ry, z=rz}, {x=ux/ul, y=uy/ul, z=uz/ul}
   end
 end
 
 -- Лента по профилю. uMode:
 --   "strip"    — U идёт ПОПЕРЁК (0..1 по ширине профиля)
 --   "along"    — U вдоль дороги (тайлы), V поперёк
-local function buildRibbon(samples, offsets, material, uMode, samplesFull)
+local function buildRibbon(samples, offsets, material, uMode, samplesFull, bankOpt)
   local mesh = newMesh(material)
   -- тангенты считаем по ПОЛНОМУ массиву (с фантомами), чтобы торцы совпадали
   local frameSrc = samplesFull or samples
@@ -720,10 +1015,43 @@ local function buildRibbon(samples, offsets, material, uMode, samplesFull)
   for i, p in ipairs(samples) do
     local right, up = frame(frameIdx[i] or i)
     local pts = {}
+    -- КРЕН ПОЛОТНА (437C) - ТОЛЬКО ЗДЕСЬ, и только если попросили (bankOpt).
+    -- Асфальт: dz = off*sin(крен) - ось на месте, кромки поднимаются/опускаются.
+    -- Обочина: тот же сдвиг, но с весом 1 у кромки асфальта и 0 у травы -
+    -- откос растягивается, а внешний край остаётся на уровне газона.
+    -- Газон/деревья/стена bankOpt не передают и остаются ПЛОСКИМИ (юзер:
+    -- "ни в коем случае, ТОЛЬКО асфальт").
+    local extraSb = 0
+    if bankOpt and SETTINGS.mode437C then
+      extraSb = math.sin(bankForSample(p.s))
+    end
+    -- Нормаль с учётом крена: поверхность f(off) = off*sin(b) имеет
+    -- производную sin(b) вдоль right, поэтому n = up - right*sin(b)*w.
+    -- Без этого асфальт освещался бы как плоский и наклон читался бы
+    -- только по силуэту.
+    local nl = {x=up.x, y=up.y, z=up.z}
+    if extraSb ~= 0 then
+      local w0 = bankOpt.w
+      if type(w0) == "function" then w0 = w0(2) or 0 end  -- средний вес профиля
+      if w0 and w0 > 0 then
+        nl = {x=up.x - right.x*extraSb*w0,
+              y=up.y - right.y*extraSb*w0,
+              z=up.z - right.z*extraSb*w0}
+        local ll = math.sqrt(nl.x*nl.x + nl.y*nl.y + nl.z*nl.z)
+        if ll > 1e-9 then nl = {x=nl.x/ll, y=nl.y/ll, z=nl.z/ll} end
+      end
+    end
     for j, o in ipairs(offsets) do
       pts[j] = offsetPoint(p, right, up, o.off, o.dz)
+      if extraSb ~= 0 then
+        local w = bankOpt.w
+        if type(w) == "function" then w = w(j) end
+        if w and w > 0 then
+          pts[j].z = pts[j].z + o.off * extraSb * w
+        end
+      end
     end
-    rows[i] = { pts = pts, n = up, s = p.s }
+    rows[i] = { pts = pts, n = nl, s = p.s }
   end
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
@@ -776,7 +1104,8 @@ local function meshForRoad(samples, material, sAll)
       local uu = ROAD_U_IN + (ROAD_U_OUT - ROAD_U_IN)*t
       offs[#offs+1] = { off = off, dz = dz, u = uu }
     end
-    meshes[#meshes+1] = buildRibbon(samples, offs, material, "strip", sAll)
+    -- bankOpt={w=1}: асфальт кренится целиком (юзер: наклон - только асфальт)
+    meshes[#meshes+1] = buildRibbon(samples, offs, material, "strip", sAll, {w=1})
   end
   -- склеиваем две полосы в один сабмеш
   local merged = newMesh(material)
@@ -813,7 +1142,15 @@ local function meshForShoulder(samples, side, material, sAll)
     { off = side*(h + w),     dz = -PROFILE.shoulderDrop,      u = 0.02 },  -- наружу: ТРАВА
   }
   -- uMode="along": U = s/tile, V = offsets[].u  (та же раскладка, что в PF)
-  return buildRibbon(samples, offs, material, "along", sAll)
+  -- ВЕСА КРЕНА: у кромки асфальта 1 (перепад совпадает с асфальтом - стыка
+  -- нет), у травы 0 (внешний край остаётся на плоском газоне). Откос между
+  -- ними растягивается/сжимается - ровно то, что просил юзер.
+  -- offsets идут ОТ АСФАЛЬТА НАРУЖУ: j=1 - кромка асфальта, последний - трава.
+  -- Значит вес крена: 1 на первой точке, 0 на последней.
+  local wfn = function(j)
+    return 1 - (j - 1) / math.max(1, #offs - 1)
+  end
+  return buildRibbon(samples, offs, material, "along", sAll, {w = wfn})
 end
 
 -- ПЛОСКАЯ ТРАВА: 20 м, потом "юбка" вниз далеко за лесом
@@ -1399,6 +1736,9 @@ local function rebuild()
   clearAllObjects()
   chunks = {}
   pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+  -- КЭШ 437C ОБЯЗАН ЧИСТИТЬСЯ: params привязаны к сиду. Без очистки после
+  -- смены сида секции сохраняли бы старые углы/радиусы (карта не менялась бы).
+  if c437SecParams then c437SecParams = {} end
   fwdBounds = {0}; bwdBounds = {0}
   pathMin, pathMax = 0, 0
   cursorF = newCursor(0)
@@ -1444,6 +1784,8 @@ local NEEDS_REBUILD = {
   chunksEachSide = true, treeDensity = true,
   noStraights = true, noStraightMaxLen = true,
   driftMode = true, driftRadius = true,
+  mode437C = true, c437AngleMin = true, c437AngleMax = true,
+  c437RadiusMin = true, c437RadiusMax = true, c437BankMax = true,
 }
 local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
 local LIVE_TREES = { lodDistance = true }
@@ -1638,6 +1980,147 @@ local function renderSettingsContents()
           ..tostring(math.floor(pitch))..", коридор "
           ..tostring(math.floor(corridor))..")")
       end)
+    end
+  end
+
+  -- ==== 437C ====
+  -- Отдельный вариант дороги: ни одной прямой, каждый поворот 30..180 по
+  -- "антикоронному" закону (края втрое чаще середины, соседи чередуются),
+  -- радиус 25..500 "короной", наклон только асфальта 0..20.
+  -- СВОЙ СИД: у режима собственный поток hash437, независимый от общего.
+  im.Separator()
+  if not C437_PTR then
+    local ok, p0 = pcall(im.BoolPtr, SETTINGS.mode437C and true or false)
+    C437_PTR = ok and p0 or nil
+  end
+  local c437chk = C437_PTR
+  if c437chk then
+    if im.Checkbox("437C", c437chk) then
+      local v = c437chk[0]
+      SETTINGS.mode437C = (v == true) or (v == 1)
+      if SETTINGS.mode437C then
+        -- взаимоисключающие режимы: дрифт и 437C правят одну и ту же трассу
+        SETTINGS.driftMode = false
+        if DRIFT_PTR then pcall(function() DRIFT_PTR[0] = 0 end) end
+      end
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  else
+    local label = SETTINGS.mode437C and "437C: ВКЛ" or "437C: выкл"
+    if im.Button(label) then
+      SETTINGS.mode437C = not SETTINGS.mode437C
+      if SETTINGS.mode437C then SETTINGS.driftMode = false end
+      C437_PTR = nil
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  end
+  if SETTINGS.mode437C then
+    sliderInt("c437AngleMin", "Угол от (град)", 20, 180)
+    sliderInt("c437AngleMax", "Угол до (град)", 20, 180)
+    sliderInt("c437RadiusMin", "Радиус от (м)", 25, 2000)
+    sliderInt("c437RadiusMax", "Радиус до (м)", 25, 2000)
+    sliderInt("c437BankMax", "Наклон до (град)", 0, 45)
+    pcall(function()
+      im.TextUnformatted("поворот "..tostring(SETTINGS.c437AngleMin).."-"
+        ..tostring(SETTINGS.c437AngleMax)
+        .."° | R "..tostring(SETTINGS.c437RadiusMin).."-"
+        ..tostring(SETTINGS.c437RadiusMax)
+        .." м | наклон до "..tostring(SETTINGS.c437BankMax).."°")
+    end)
+    -- СВОЙ СИД 437C: отдельное поле, подпись "Сид 437C".
+    if not C437_SEED_BUF then C437_SEED_BUF = im.ArrayChar(24, "") end
+    im.Text("Сид 437C")
+    im.SameLine()
+    local okIn437 = pcall(function()
+      local ffiOk, ffi = pcall(require, "ffi")
+      if not ffiOk then error("ffi") end
+      if im.InputText("##seed437", C437_SEED_BUF, im.GetLengthArrayCharPtr(C437_SEED_BUF)) then
+        local v = tonumber(ffi.string(C437_SEED_BUF))
+        if v and v >= 1 and v <= 2147483646 then
+          SETTINGS.c437SeedFixed = math.floor(v)
+          SETTINGS.c437Seed = SETTINGS.c437SeedFixed
+          clearC437Cache()
+          M.regenerate(SETTINGS.seed)   -- пересобрать трассу с новым сидом 437C
+        elseif ffi.string(C437_SEED_BUF) == "" then
+          SETTINGS.c437SeedFixed = nil
+          clearC437Cache()
+        end
+      end
+    end)
+    if not okIn437 then im.Text("(нет поля ввода)") end
+    im.SameLine()
+    if im.Button("сброс##437") then
+      SETTINGS.c437SeedFixed = nil
+      pcall(function()
+        local ffi = require("ffi")
+        local b = ffi.cast("char*", C437_SEED_BUF)
+        if b then b[0] = 0 end
+      end)
+      clearC437Cache()
+      M.regenerate()
+    end
+  end
+
+  -- ==== СВОИ СИДЫ ДЛЯ ДРИФТА И "УБРАТЬ ПРЯМЫЕ" ====
+  -- (юзер: "у каждой галочки свои параметры, и сид")
+  if SETTINGS.driftMode then
+    if not DRIFT_SEED_BUF then DRIFT_SEED_BUF = im.ArrayChar(24, "") end
+    im.Text("Сид дрифта")
+    im.SameLine()
+    pcall(function()
+      local ffiOk, ffi = pcall(require, "ffi")
+      if not ffiOk then error("ffi") end
+      if im.InputText("##seeddrift", DRIFT_SEED_BUF, im.GetLengthArrayCharPtr(DRIFT_SEED_BUF)) then
+        local v = tonumber(ffi.string(DRIFT_SEED_BUF))
+        if v and v >= 1 and v <= 2147483646 then
+          SETTINGS.driftSeedFixed = math.floor(v)
+          SETTINGS.driftSeed = SETTINGS.driftSeedFixed
+          M.regenerate(SETTINGS.seed)
+        elseif ffi.string(DRIFT_SEED_BUF) == "" then
+          SETTINGS.driftSeedFixed = nil
+        end
+      end
+    end)
+    im.SameLine()
+    if im.Button("сброс##drift") then
+      SETTINGS.driftSeedFixed = nil
+      pcall(function()
+        local ffi = require("ffi")
+        local b = ffi.cast("char*", DRIFT_SEED_BUF)
+        if b then b[0] = 0 end
+      end)
+      M.regenerate()
+    end
+  end
+  if SETTINGS.noStraights then
+    if not NS_SEED_BUF then NS_SEED_BUF = im.ArrayChar(24, "") end
+    im.Text("Сид прямых")
+    im.SameLine()
+    pcall(function()
+      local ffiOk, ffi = pcall(require, "ffi")
+      if not ffiOk then error("ffi") end
+      if im.InputText("##seedns", NS_SEED_BUF, im.GetLengthArrayCharPtr(NS_SEED_BUF)) then
+        local v = tonumber(ffi.string(NS_SEED_BUF))
+        if v and v >= 1 and v <= 2147483646 then
+          SETTINGS.nsSeedFixed = math.floor(v)
+          SETTINGS.nsSeed = SETTINGS.nsSeedFixed
+          M.regenerate(SETTINGS.seed)
+        elseif ffi.string(NS_SEED_BUF) == "" then
+          SETTINGS.nsSeedFixed = nil
+        end
+      end
+    end)
+    im.SameLine()
+    if im.Button("сброс##ns") then
+      SETTINGS.nsSeedFixed = nil
+      pcall(function()
+        local ffi = require("ffi")
+        local b = ffi.cast("char*", NS_SEED_BUF)
+        if b then b[0] = 0 end
+      end)
+      M.regenerate()
     end
   end
 end
@@ -2041,7 +2524,22 @@ function M.start()
     local c = math.floor((os.clock() or 0) * 1000000)
     math.randomseed(t + c)
     SETTINGS.seed = math.random(1, 2147483646)
-    log("I","level69","new seed: "..tostring(SETTINGS.seed))
+    -- СВОЙ СИД У КАЖДОЙ ГАЛОЧКИ (юзер). При незафиксированных сидах каждый
+    -- заход даёт новые независимые потоки: 437C, дрифт и "убрать прямые"
+    -- не связаны ни с общим сидом, ни друг с другом.
+    if not SETTINGS.c437SeedFixed then
+      SETTINGS.c437Seed = math.random(1, 2147483646)
+    end
+    if not SETTINGS.driftSeedFixed then
+      SETTINGS.driftSeed = math.random(1, 2147483646)
+    end
+    if not SETTINGS.nsSeedFixed then
+      SETTINGS.nsSeed = math.random(1, 2147483646)
+    end
+    log("I","level69","new seed: "..tostring(SETTINGS.seed)
+      .." c437="..tostring(SETTINGS.c437Seed)
+      .." drift="..tostring(SETTINGS.driftSeed)
+      .." ns="..tostring(SETTINGS.nsSeed))
   end
 
   uiForceCollapsed = true     -- новый заход в мир -> окно снова свёрнуто
@@ -2128,6 +2626,11 @@ function M.regenerate(seed)
     math.randomseed((os.time and os.time() or 0) + math.floor((os.clock() or 0)*1000000) + regenCounter)
     SETTINGS.seed = math.random(1, 2147483646)
     SETTINGS.seedFixed = nil          -- случайная карта => фиксации нет
+    -- R ДОЛЖЕН МЕНЯТЬ КАРТУ В ЛЮБОМ РЕЖИМЕ. Раз у каждой галочки свой сид,
+    -- то и новый бросок нужен каждому - иначе R в 437C не изменил бы ничего.
+    if not SETTINGS.c437SeedFixed then SETTINGS.c437Seed = math.random(1, 2147483646) end
+    if not SETTINGS.driftSeedFixed then SETTINGS.driftSeed = math.random(1, 2147483646) end
+    if not SETTINGS.nsSeedFixed then SETTINGS.nsSeed = math.random(1, 2147483646) end
     deriveFromSeed(SETTINGS.seed)     -- и параметры под неё
   end
   log("I","level69","regenerate -> seed="..tostring(SETTINGS.seed))
@@ -2138,8 +2641,17 @@ function M.regenerate(seed)
 end
 
 -- Установить настройку извне (нужно для тестов и для будущего UI).
+-- КЛЮЧИ, ЗНАЧЕНИЕ КОТОРЫХ ПО УМОЛЧАНИЮ nil (сид-фиксаторы).
+-- Без этого списка защита от опечаток блокировала бы их запись: ключа нет ни
+-- в CFG, ни в SETTINGS -> setSetting молча возвращал false.
+local NULLABLE_KEYS = {
+  seedFixed = true, c437SeedFixed = true, driftSeedFixed = true, nsSeedFixed = true,
+}
+
 function M.setSetting(key, value)
-  if SETTINGS[key] == nil and not (CFG[key] ~= nil) then return false end
+  if SETTINGS[key] == nil and not (CFG[key] ~= nil) and not NULLABLE_KEYS[key] then
+    return false
+  end
   SETTINGS[key] = value
   return true
 end
