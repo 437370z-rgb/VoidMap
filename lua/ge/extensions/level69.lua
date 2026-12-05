@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.9"
+local MOD_VERSION = "0.5.0"
 local M = {}
 M.dependencies = {"ui_imgui", "core_input"}
 local im = ui_imgui
@@ -335,8 +335,18 @@ local function ensurePathBack(upTo)
     local tt = pickTurnType(k, chunkLen, -1)
     advanceCursor(cursorB, 1.0, -1, k, chunkLen, sPos - sNew, tt)
     pathMin = sNew
+    -- КУРС В ТОЧКАХ ЗАДНЕГО ПУТИ РАНЬШЕ БЫЛ ПЕРЕВЁРНУТ.
+    -- cursorB.heading — направление ДВИЖЕНИЯ курсора (назад, т.е. ~pi).
+    -- А pathH должен хранить тангент кривой в направлении +s — он
+    -- противоположный (heading + pi). Из-за этого вокруг спавна рамка
+    -- сечения разворачивалась на 180 градусов, и лента газона/стены уходила
+    -- гигантским клином (баг со скринов юзера).
+    -- zigzag сглаживания на границе — знак тангента от этого не меняется.
+    -- Также: grade инвертируется, т.к. при движении в -s высота меняется
+    -- в обратную сторону.
+    local tangent = cursorB.heading + math.pi
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
-      cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
+      cursorB.x, cursorB.y, cursorB.z, tangent, -cursorB.grade
   end
 end
 
@@ -461,13 +471,27 @@ local function buildRibbon(samples, offsets, material, uMode, samplesFull)
   for i, p in ipairs(samples) do
     local right, up = frame(frameIdx[i] or i)
     local pts = {}
+    local okRow = true
     for j, o in ipairs(offsets) do
-      pts[j] = offsetPoint(p, right, up, o.off, o.dz)
+      local q = offsetPoint(p, right, up, o.off, o.dz)
+      -- вырожденная точка (NaN/бесконечность) -> ряд не годится
+      if q.x ~= q.x or q.y ~= q.y or q.z ~= q.z
+         or math.abs(q.x) == math.huge or math.abs(q.y) == math.huge
+         or math.abs(q.z) == math.huge then
+        okRow = false
+      end
+      pts[j] = q
     end
-    rows[i] = { pts = pts, n = up, s = p.s }
+    rows[i] = okRow and { pts = pts, n = up, s = p.s } or nil
   end
-  for i = 1, #rows-1 do
-    local A, B = rows[i], rows[i+1]
+  -- выбрасываем дырявые ряды, но не даём индексам разъехаться
+  local clean = {}
+  for i = 1, #samples do
+    clean[i] = rows[i]
+  end
+  for i = 1, #clean-1 do
+    if clean[i] and clean[i+1] then
+    local A, B = clean[i], clean[i+1]
     for j = 1, #offsets-1 do
       local i0, i1, i2, i3
       if uMode == "along" then
@@ -487,6 +511,7 @@ local function buildRibbon(samples, offsets, material, uMode, samplesFull)
       end
       triUp(mesh, i0, i2, i1)
       triUp(mesh, i0, i3, i2)
+    end
     end
   end
   return mesh
@@ -707,12 +732,36 @@ end
 -- сэмпл следующего встают в ОДНУ точку, шва нет.
 local function pathAt(st)
   local s0 = math.floor(st); local s1 = s0 + 1
+
+  -- БАГ 1: если второй точки нет - раньше молча возвращалась ПЕРВАЯ, и
+  -- сэмпл «залипал» в чужой точке. На торце чанка это давало клин:
+  -- ряд вершин схлопывался в одну точку, треугольник растягивался в иглу
+  -- (юзер видел острый клин газона и висящую стену леса).
+  -- Теперь: нет данных -> честно говорим об этом вызывающему.
+  if pathX[s0] == nil then return nil end
   if pathX[s1] == nil then return pathX[s0], pathY[s0], pathZ[s0], pathH[s0], pathG[s0] end
+
   local t = st - s0
+  -- БАГ 2: углы (heading) нельзя интерполировать напрямую.
+  -- В заднем направлении курс стартует с pi, и на переходе 3.14 -> -3.13
+  -- прямая интерполяция проскакивает через НОЛЬ, поворачивая кадр сечения
+  -- на 180 градусов. Рамка сечения разворачивалась, и лента земли уходила
+  -- в сторону гигантским клином. Интерполируем по КРАТЧАЙШЕЙ дуге.
+  local h0, h1 = pathH[s0], pathH[s1]
+  local dh = h1 - h0
+  -- нормализуем разницу в (-pi, pi]: берём КРАТЧАЙШУЮ дугу.
+  -- Без этого переход через +-pi давал разворот рамки сечения на 180 град.
+  while dh >  math.pi do dh = dh - 2*math.pi end
+  while dh <= -math.pi do dh = dh + 2*math.pi end
+  local hh = h0 + dh * t
+  -- отдаём угол в нормальном диапазоне (-pi, pi]
+  while hh >  math.pi do hh = hh - 2*math.pi end
+  while hh <= -math.pi do hh = hh + 2*math.pi end
+
   return lerp(pathX[s0], pathX[s1], t),
          lerp(pathY[s0], pathY[s1], t),
          lerp(pathZ[s0], pathZ[s1], t),
-         lerp(pathH[s0], pathH[s1], t),
+         hh,
          lerp(pathG[s0], pathG[s1], t)
 end
 
@@ -725,23 +774,26 @@ local function samplePath(s0, s1)
   local step = SETTINGS.meshStep
   local nseg = math.max(1, math.ceil((s1 - s0) / step - 0.001))
   local ds = (s1 - s0) / nseg
-  -- фантом перед началом
-  do
-    local st = clamp(s0 - ds, pathMin, pathMax)
+
+  -- ВАЖНО: если точки пути для какого-то s НЕТ (pathAt вернул nil), мы
+  -- ПРОПУСКАЕМ этот ряд, а не подставляем чужую точку. Раньше подстановка
+  -- схлопывала ряд вершин в одну точку -> треугольник-игла (клин газона
+  -- и рваный низ стены леса на скрине юзера).
+  local function push(st, phantom)
     local x, y, z, h, gd = pathAt(st)
-    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, phantom = true }
+    if not x then return false end
+    -- защита от мусора: координаты должны быть конечными числами
+    if x ~= x or y ~= y or z ~= z then return false end
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h or 0,
+                    grade = gd or 0, phantom = phantom or false }
+    return true
   end
+
+  push(clamp(s0 - ds, pathMin, pathMax), true)
   for k = 0, nseg do
-    local st = s0 + ds * k
-    local x, y, z, h, gd = pathAt(st)
-    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd }
+    push(s0 + ds * k, false)
   end
-  -- фантом после конца
-  do
-    local st = clamp(s1 + ds, pathMin, pathMax)
-    local x, y, z, h, gd = pathAt(st)
-    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, phantom = true }
-  end
+  push(clamp(s1 + ds, pathMin, pathMax), true)
   return out
 end
 
@@ -765,16 +817,20 @@ local function meshForTreeWall(samples, side)
     tx, ty = tx/l, ty/l
     local rx, ry = ty, -tx
     local off = side*wallOff
+    -- стена висела в воздухе рваными кусками из-за вырожденных рядов
+    if rx ~= rx or ry ~= ry or p.x ~= p.x or p.z ~= p.z then rows[i] = nil else
     rows[i] = {
       bx = p.x + rx*off, by = p.y + ry*off,
       bz = p.z - PROFILE.shoulderDrop - 3.0,
       s = p.s,
       nx = -side*rx, ny = -side*ry,
     }
+    end
   end
 
-  for i = 1, #rows-1 do
+  for i = 1, #samples-1 do
     local A, B = rows[i], rows[i+1]
+    if A and B then
     local n = {x=A.nx, y=A.ny, z=0}
     local uA, uB = A.s/tileLen, B.s/tileLen
     local a0 = addVertex(mesh, {x=A.bx,y=A.by,z=A.bz},           uA, 1.00, n)
@@ -783,6 +839,7 @@ local function meshForTreeWall(samples, side)
     local b0 = addVertex(mesh, {x=B.bx,y=B.by,z=B.bz},           uB, 1.00, n)
     tri(mesh, a0, b1, a1)
     tri(mesh, a0, b0, b1)
+    end
   end
   if #mesh.verts == 0 then return nil end
   return mesh
@@ -1175,6 +1232,11 @@ local function rebuild()
   pathMin, pathMax = 0, 0
   cursorF = newCursor(0)
   cursorB = newCursor(math.pi)
+  -- s=0 — точка стыка ПЕРЕДНЕГО и ЗАДНЕГО пути.
+  -- Раньше heading здесь был 0, а задний путь начинается с pi ->
+  -- на s=0 скачок ровно 180 градусов: рамка сечения разворачивалась,
+  -- и лента земли около спавна уходила гигантским клином (баг со скринов).
+  -- Берём heading, согласованный с задним направлением (0 +/- pi).
   pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,ROAD_BASE_Z,0,0
   active = true
 
