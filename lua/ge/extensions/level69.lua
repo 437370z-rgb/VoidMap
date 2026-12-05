@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.7"
+local MOD_VERSION = "0.4.8"
 local M = {}
 M.dependencies = {"ui_imgui", "core_input"}
 local im = ui_imgui
@@ -884,23 +884,46 @@ local function playerS()
   local veh = be and be:getPlayerVehicle(0)
   if not veh then return lastPlayerS end
   local pos = veh:getPosition()
+
+  -- МАШИНА УЕХАЛА ДАЛЬШЕ ПОСТРОЕННОГО ПУТИ (телепорт, большой прыжок):
+  -- достраиваем путь до её Y, иначе playerS прилипает к pathMax и стриминг
+  -- считает wantHi от устаревшей точки -> дорога никогда не догоняет машину
+  -- (юзер видел обрыв ровно там, где стоял).
+  do
+    local aheadF  = pos.y - (pathY[pathMax] or 0)
+    local behindB = (pathY[pathMin] or 0) - pos.y
+    if aheadF > 400 then
+      ensurePath(math.floor(pos.y) + 1200)
+    elseif behindB > 400 then
+      ensurePathBack(math.floor(pos.y) - 1200)
+    end
+  end
   -- Без глобальной обрезки: ищем вокруг ПРОШЛОЙ позиции (±600 м), а не [±3000].
   -- Раньше clamp на ±3000 останавливал генерацию после 3 км — дорога кончалась.
-  local best, bestD = lastPlayerS, math.huge
-  local lo = math.max(pathMin, lastPlayerS - 600)
-  local hi = math.min(pathMax, lastPlayerS + 600)
-  for sv = lo, hi, 2 do
-    local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
-    local d = dx*dx + dy*dy + dz*dz
-    if d < bestD then bestD, best = d, sv end
-  end
-  -- Машина уехала дальше, чем ±600 от прошлого места: расширяем поиск по всему пути
-  if bestD > 550*550 then
-    for sv = pathMin, pathMax, 4 do
-      local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
-      local d = dx*dx + dy*dy + dz*dz
-      if d < bestD then bestD, best = d, sv end
+  local best, bestD = lastPlayerS or 0, math.huge
+  local function scanRange(from, to, step)
+    local sv = math.floor(from)
+    while sv <= to do
+      local px, py, pz = pathX[sv], pathY[sv], pathZ[sv]
+      if px then   -- точки на каждом целом s есть, но проверяем на всякий случай
+        local dx, dy, dz = pos.x - px, pos.y - py, (pos.z - pz)*0.2
+        local d = dx*dx + dy*dy + dz*dz
+        if d < bestD then bestD, best = d, sv end
+      end
+      sv = sv + step
     end
+  end
+  -- Ищем ВОКРУГ прошлой точки, а не глобальный минимум по всему пути:
+  -- дорога петляет и может проходить близко к себе же, тогда глобальный
+  -- минимум «прыгает» на чужой участок -> стриминг уезжает вперёд
+  -- и настоящая дорога под машиной остаётся без чанков (обрыв).
+  local last = lastPlayerS or 0
+  local lo = math.max(pathMin, last - 600)
+  local hi = math.min(pathMax, last + 600)
+  scanRange(lo, hi, 1)
+  -- Если рядом ничего не нашли — расширяем, но НЕ дальше +-2500 от прошлой точки
+  if bestD > 300*300 then
+    scanRange(math.max(pathMin, last - 2500), math.min(pathMax, last + 2500), 2)
   end
   lastPlayerS = best
   return best
@@ -948,26 +971,55 @@ local function streamAndTrim()
   local wantHi = s + math.max(SETTINGS.streamAheadMeters or 0, aheadChunks * avgChunk)
   local wantLo = s - math.max(SETTINGS.streamBehindMeters or 0, behindChunks * avgChunk)
 
-  -- строим ДО 3 недостающих чанков за тик (короткие чанки = дорога не успевала)
+  -- строим ДО 3 недостающих чанков за тик.
+  -- ВАЖНО: каждый buildChunk в pcall. Раньше ошибка построения убивала весь
+  -- update() -> renderSettings() ниже не вызывался (ImGui ПРОПАДАЛ),
+  -- а стриминг вставал навсегда (дорога обрывалась). Это и видел юзер.
+  -- Если под машиной или впереди есть дырка, строим БОЛЬШЕ за тик (до 6),
+  -- иначе на быстрой езде дорога не успевает и появляется обрыв.
+  local urgent = 0
+  do
+    local ci = chunkIndexAt(s)
+    for k = ci, ci + 6 do
+      if not chunks[k] then urgent = urgent + 1 end
+    end
+  end
+  local maxPerTick = urgent > 0 and 6 or 3
+
   local built = 0
   local i = chunkIndexAt(wantLo)
-  while built < 3 do
+  while built < maxPerTick do
     local s0, s1 = chunkRange(i)
     if s0 > wantHi then break end
     if not chunks[i] and s1 > wantLo - SETTINGS.baseChunkLength and s0 <= wantHi then
-      buildChunk(i, s0, s1)
-      built = built + 1
+      local okB, errB = pcall(buildChunk, i, s0, s1)
+      if okB then
+        built = built + 1
+      else
+        log("E","level69","buildChunk("..tostring(i)..") failed: "..tostring(errB))
+      end
     end
     i = i + 1
     if i > 400 then break end
   end
-  if built > 0 and be and be.reloadCollision ~= nil then be:reloadCollision() end
+  if built > 0 then pcall(function() if be and be.reloadCollision ~= nil then be:reloadCollision() end end) end
 
-  -- удаляем только то, что осталось далеко позади/впереди и не является базой
+  -- Удаляем только когда впереди УЖЕ есть запас.
+  -- Раньше чанки удалялись сразу, даже если новые ещё не построились ->
+  -- на быстрой езде дорога на секунду исчезала (тот самый обрыв).
+  local aheadCount = 0
+  local ci = chunkIndexAt(s)
+  for k = ci, ci + aheadChunks do
+    if chunks[k] then aheadCount = aheadCount + 1 end
+  end
+  local canTrim = aheadCount >= math.min(aheadChunks, 4)
+
   for i, c in pairs(chunks) do
-    local s0, s1 = chunkRange(i)
-    if s1 < wantLo - avgChunk or s0 > wantHi + avgChunk then
-      deleteChunk(i)
+    if canTrim then
+      local s0, s1 = chunkRange(i)
+      if s1 < wantLo - avgChunk or s0 > wantHi + avgChunk then
+        deleteChunk(i)
+      end
     end
   end
 end
@@ -1036,6 +1088,7 @@ local function rebuild()
   log("I","level69","rebuild done: gen="..GENERATION.." chunks="..n..(okBuild and "" or " (WITH ERRORS)"))
 end
 
+-- DEBUG STATE (для тестов, не мешает игре)
 -- ============================================================
 -- GUI
 -- ============================================================
@@ -1130,13 +1183,18 @@ local function update(dtReal, dtSim, dtRaw)
   local now = os.clock()
   if now - lastBuildTime >= 0.15 then
     lastBuildTime = now
-    streamAndTrim()
+    local okS, errS = pcall(streamAndTrim)
+    if not okS then log("E","level69","streamAndTrim failed: "..tostring(errS)) end
   end
   if settingsDirty and now - settingsChangedAt >= 0.6 then
     settingsDirty = false
-    rebuild()
+    local okR, errR = pcall(rebuild)
+    if not okR then log("E","level69","rebuild failed: "..tostring(errR)) end
   end
-  renderSettings()
+  -- GUI рисуем ВСЕГДА, даже если выше что-то упало:
+  -- пропавший ImGui = юзер не может вернуть трассу
+  local okUi, errUi = pcall(renderSettings)
+  if not okUi then log("E","level69","renderSettings failed: "..tostring(errUi)) end
 end
 
 function M.onExtensionLoaded()
