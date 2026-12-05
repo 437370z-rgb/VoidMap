@@ -9,10 +9,26 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.6"
+local MOD_VERSION = "0.4.7"
 local M = {}
-M.dependencies = {"ui_imgui"}
+M.dependencies = {"ui_imgui", "core_input"}
 local im = ui_imgui
+
+-- Клава: действие объявлено JSON-файлом
+-- lua/ge/extensions/core/input/actions/level69.json -> "level69_new_route".
+-- Оно появится в Настройки > Управление > Игра, где юзер сам назначит клавишу.
+-- (Раньше R вообще не была привязана: в игре R = штатный ресет машины,
+--  поэтому "нажал R — ничего не произошло".)
+-- Действие вызывает M.regenerateByKey() через onDown.
+local rKeyCooldown = 0
+
+function M.regenerateByKey()
+  -- защита от двойного срабатывания при зажатой клавише
+  local now = os.clock()
+  if now - rKeyCooldown < 1.0 then return end
+  rKeyCooldown = now
+  M.regenerate(math.random(1, 2147483646))
+end
 
 -- ============================================================
 -- НАСТРОЙКИ (все настраиваются в GUI, сохраняются в SETTINGS)
@@ -71,6 +87,7 @@ local cursorF = nil          -- состояние "вперёд"
 local cursorB = nil          -- состояние "назад"
 local lastBuildTime = 0
 local collisionDirty = false
+local ALL_OBJECTS = {}   -- все созданные ProceduralMesh (для полной зачистки)
 local settingsDirty = false
 local settingsChangedAt = 0
 local lastSettingsUiError = nil
@@ -744,13 +761,52 @@ end
 -- ============================================================
 -- ЧАНКИ
 -- ============================================================
+-- Поколение: при каждом R имена получают новый суффикс.
+-- Без этого второй R регистрировал те же имена (level69_chunk_0) -> движок
+-- либо отказывал в регистрации, либо оставлял старый объект жить в дереве,
+-- и на карте копился мусор (баг юзера: "R наплодила кучу мусора").
+local GENERATION = 0
+
 local function spawnObject(name)
   local obj = createObject("ProceduralMesh")
   obj:setPosition(vec3(0,0,0))
   obj.canSave = false
-  obj:registerObject(name)
-  scenetree.MissionGroup:add(obj.obj)
+  local uname = "level69_g"..tostring(GENERATION).."_"..name
+  obj:registerObject(uname)
+  pcall(function() scenetree.MissionGroup:add(obj.obj) end)
+  ALL_OBJECTS[#ALL_OBJECTS+1] = obj
   return obj
+end
+
+-- Удалить объект и физически выкинуть его из scenetree.
+-- ProceduralMesh:delete() один не всегда убирает объект из дерева миссии ->
+-- после нескольких R на карте копился мусор (баг юзера с веером).
+local function destroyObject(obj)
+  if not obj then return end
+  -- эталон BeamNG.Earth: удаление = obj:delete() (объект удаляется из дерева сам)
+  pcall(function() obj:delete() end)
+  if obj.obj then
+    pcall(function() obj.obj:delete() end)
+  end
+end
+
+-- Аварийная зачистка: перебрать дерево миссии и снести ВСЁ с префиксом level69_.
+-- Спасает, если объект потерялся (Lua-ошибка посреди buildChunk) и его ссылка
+-- не попала ни в chunks, ни в ALL_OBJECTS.
+local function purgeSceneTree()
+  if not scenetree or not scenetree.MissionGroup then return 0 end
+  local victims = {}
+  local ok = pcall(function()
+    for _, o in ipairs(scenetree.MissionGroup:getObjectArray()) do
+      local nm = nil
+      pcall(function() nm = o:getName() end)
+      if nm and string.sub(tostring(nm), 1, 8) == "level69_" then
+        victims[#victims+1] = o
+      end
+    end
+  end)
+  for _, o in ipairs(victims) do pcall(function() o:delete() end) end
+  return #victims
 end
 
 
@@ -814,8 +870,8 @@ end
 local function deleteChunk(index)
   local c = chunks[index]
   if not c then return end
-  if c.object then c.object:delete() end
-  if c.visObject then c.visObject:delete() end
+  destroyObject(c.object)
+  destroyObject(c.visObject)
   chunks[index] = nil
   collisionDirty = true
 end
@@ -883,8 +939,14 @@ end
 local function streamAndTrim()
   local s = playerS()
 
-  local wantLo = s - SETTINGS.streamBehindMeters
-  local wantHi = s + SETTINGS.streamAheadMeters
+  -- Слайдеры «Чанков вперёд/назад» раньше вообще не читались (висели мёртвыми),
+  -- стриминг шёл по метрам. Теперь считаем метры ОТ ЧИСЛА ЧАНКОВ:
+  -- юзер ставит 8 вперёд — значит держим минимум 8 чанков впереди.
+  local aheadChunks  = math.max(2, SETTINGS.chunksAhead or 8)
+  local behindChunks = math.max(0, SETTINGS.chunksBehind or 2)
+  local avgChunk = SETTINGS.baseChunkLength or 250
+  local wantHi = s + math.max(SETTINGS.streamAheadMeters or 0, aheadChunks * avgChunk)
+  local wantLo = s - math.max(SETTINGS.streamBehindMeters or 0, behindChunks * avgChunk)
 
   -- строим ДО 3 недостающих чанков за тик (короткие чанки = дорога не успевала)
   local built = 0
@@ -904,7 +966,7 @@ local function streamAndTrim()
   -- удаляем только то, что осталось далеко позади/впереди и не является базой
   for i, c in pairs(chunks) do
     local s0, s1 = chunkRange(i)
-    if s1 < wantLo - SETTINGS.baseChunkLength*2 or s0 > wantHi + SETTINGS.baseChunkLength*2 then
+    if s1 < wantLo - avgChunk or s0 > wantHi + avgChunk then
       deleteChunk(i)
     end
   end
@@ -914,7 +976,20 @@ end
 -- СТАРТ
 -- ============================================================
 local function rebuild()
-  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
+  -- зачищаем ВСЁ, что создали (дорогу И лес/стену), иначе после R
+  -- остаются висящие объекты и на карте растёт мусорный веер
+  for i = #ALL_OBJECTS, 1, -1 do
+    destroyObject(ALL_OBJECTS[i])
+    ALL_OBJECTS[i] = nil
+  end
+  -- добиваем всё, что каким-то образом осталось в дереве под нашими именами
+  local purged = purgeSceneTree()
+  if purged > 0 then log("I","level69","rebuild: purge removed "..purged.." stale objects") end
+  GENERATION = GENERATION + 1
+  for _, c in pairs(chunks) do
+    destroyObject(c.object)
+    destroyObject(c.visObject)
+  end
   chunks = {}
   pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
   fwdBounds = {0}; bwdBounds = {0}
@@ -928,26 +1003,37 @@ local function rebuild()
   ensurePath(half)
   ensurePathBack(-half)
 
-  -- чанки вперёд
-  local k = 0
-  while true do
-    ensureFwdChunk(k)
-    local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
-    if s0 >= half then break end
-    buildChunk(k, s0, s1)
-    k = k + 1
+  -- Сборка в защищённом блоке: если один чанк упадёт, остальные всё равно
+  -- построятся, и в лог попадёт причина. Раньше ошибка посреди rebuild
+  -- оставляла сцену пустой ("дорога пропала, лес остался").
+  local okBuild, buildErr = pcall(function()
+    -- чанки вперёд
+    local k = 0
+    while true do
+      ensureFwdChunk(k)
+      local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+      if s0 >= half then break end
+      buildChunk(k, s0, s1)
+      k = k + 1
+    end
+    -- чанки назад
+    k = 0
+    while true do
+      ensureBwdChunk(k)
+      local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
+      if s1 <= -half then break end
+      buildChunk(-k-1, s0, s1)
+      k = k + 1
+    end
+  end)
+  if not okBuild then
+    log("E","level69","rebuild failed: "..tostring(buildErr))
   end
-  -- чанки назад
-  k = 0
-  while true do
-    ensureBwdChunk(k)
-    local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
-    if s1 <= -half then break end
-    buildChunk(-k-1, s0, s1)
-    k = k + 1
-  end
-  if be and be.reloadCollision ~= nil then be:reloadCollision() end
+  pcall(function() if be and be.reloadCollision ~= nil then be:reloadCollision() end end)
   collisionDirty = false
+
+  local n = 0; for _ in pairs(chunks) do n = n + 1 end
+  log("I","level69","rebuild done: gen="..GENERATION.." chunks="..n..(okBuild and "" or " (WITH ERRORS)"))
 end
 
 -- ============================================================
@@ -957,8 +1043,25 @@ local function sliderFloat(key, label, minV, maxV)
   local ptr = im.FloatPtr(SETTINGS[key])
   local changed = im.SliderFloat(label, ptr, minV, maxV)
   if changed then
-    SETTINGS[key] = clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)
+    applySlider(key, clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV))
+  end
+end
+
+-- Какие настройки требуют ПЕРЕгенерации, а какие применяются на лету.
+-- Раньше ЛЮБОЙ слайдер (даже «Время суток») вызывал полный rebuild:
+-- подёргал ползунок — вся трасса пересоздалась, и на карте копились куски.
+local NEEDS_REBUILD = {
+  noise = true, insanity = true, hillHeight = true, hillFrequency = true,
+  chunksAhead = true, chunksBehind = true,
+}
+local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
+local function applySlider(key, value)
+  SETTINGS[key] = value
+  if NEEDS_REBUILD[key] then
     settingsDirty = true; settingsChangedAt = os.clock()
+  elseif LIVE_ENV[key] then
+    -- туман и время суток — применяем сразу, без пересборки трассы
+    pcall(M.setupEnvironment)
   end
 end
 
@@ -966,8 +1069,7 @@ local function sliderInt(key, label, minV, maxV)
   local ptr = im.IntPtr(SETTINGS[key])
   local changed = im.SliderInt(label, ptr, minV, maxV)
   if changed then
-    SETTINGS[key] = math.floor(clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)+0.5)
-    settingsDirty = true; settingsChangedAt = os.clock()
+    applySlider(key, math.floor(clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)+0.5))
   end
 end
 
@@ -1083,7 +1185,14 @@ end
 
 function M.stop()
   active = false
-  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
+  for i = #ALL_OBJECTS, 1, -1 do
+    destroyObject(ALL_OBJECTS[i])
+    ALL_OBJECTS[i] = nil
+  end
+  for _, c in pairs(chunks) do
+    destroyObject(c.object)
+    destroyObject(c.visObject)
+  end
   chunks = {}
   if be and be.reloadCollision and be.reloadCollision ~= nil then be:reloadCollision() end
 end

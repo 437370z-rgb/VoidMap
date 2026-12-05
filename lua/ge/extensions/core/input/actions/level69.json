@@ -1,0 +1,10 @@
+{
+  "level69_new_route": {
+    "cat": "game",
+    "order": 900,
+    "ctx": "tlua",
+    "title": "level-69: новая трасса",
+    "desc": "Генерирует бесконечную дорогу заново (новая случайная трасса).",
+    "onDown": "extensions.level69 and extensions.level69.regenerateByKey and extensions.level69.regenerateByKey()"
+  }
+}
