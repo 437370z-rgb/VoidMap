@@ -9,6 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
+local MOD_VERSION = "0.4.0"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -40,6 +41,7 @@ local CFG = {
 
   -- мир
   treeDensity = 8,         -- 0..10 плотность деревьев у дороги
+  lodDistance = 120,       -- дальше этого — билборды вместо 3D-мешей
   fogVisibility = 500.0,   -- дальность тумана (м)
   timeOfDay = 19.0,        -- час суток по умолчанию
 
@@ -432,16 +434,63 @@ local function meshForGrass(samples, side, material)
   return buildRibbon(samples, offs, material)
 end
 
--- ДЕРЕВЬЯ: билборды с настоящей текстурой ели (Potato Forest tree0).
--- Вместо конусов-пик — прямоугольник с альфа-тестом, всегда перпендикулярен
--- взгляду камеры (в вёрстке просто два перпендикулярных креста, чтобы
--- дерево выглядело объёмным с любого ракурса).
+-- ГЕОМЕТРИЯ ДЕРЕВА 1:1 ИЗ POTATO FOREST (вытащена из potato_flora.dae):
+-- 4 треугольника "крестом", высота 23.22 м, UV на всю текстуру tree0.
+-- Это НЕ конус — это их настоящий меш дерева.
+local PF_TREE = {
+  H = 23.222,
+  tris = {
+    { {p={-3.8549, 1.1998, 21.8648}, uv={1.0, 1.0}},
+      {p={7.0766, -1.6062, 0.3398}, uv={0.0, 0.0}},
+      {p={-3.7071, 1.2901, 0.0412}, uv={1.0, 0.0}} },
+    { {p={0.3851, 4.8098, 23.1963}, uv={1.0, 1.0}},
+      {p={-5.9213, -4.6249, 1.4501}, uv={0.0, 0.0}},
+      {p={0.4325, 4.6421, 1.3744}, uv={1.0, 0.0}} },
+    { {p={3.5641, 4.9306, 21.8289}, uv={0.0, 1.0}},
+      {p={3.4741, 5.0619, 0.0}, uv={0.0, 0.0}},
+      {p={-0.4856, -5.0619, 0.3792}, uv={1.0, 0.0}} },
+    { {p={1.851, -3.3653, 23.2219}, uv={0.0, 1.0}},
+      {p={2.0141, -3.3216, 1.3966}, uv={0.0, 0.0}},
+      {p={-7.0766, 3.6012, 1.4528}, uv={1.0, 0.0}} },
+  },
+}
+
+-- Построить одно дерево PF в точке base, масштаб scale, поворот yaw
+local function addPFTree(mesh, base, heading, scale, up)
+  scale = scale or 1.0
+  local ch, sh = math.cos(heading), math.sin(heading)
+  local upv = up or {x=0,y=0,z=1}
+  for _, t in ipairs(PF_TREE.tris) do
+    local ids = {}
+    for ci, corner in ipairs(t) do
+      local px, py, pz = corner.p[1]*scale, corner.p[2]*scale, corner.p[3]*scale
+      -- поворот вокруг Z
+      local rx = px*ch - py*sh
+      local ry = px*sh + py*ch
+      local wp = { x = base.x + rx, y = base.y + ry, z = base.z + pz }
+      ids[ci] = addVertex(mesh, wp, corner.uv[1], corner.uv[2], upv)
+    end
+    -- winding: наружу/вверх
+    tri(mesh, ids[1], ids[3], ids[2])
+  end
+end
+
+-- ДЕРЕВЬЯ С LOD:
+--   близко (< lodDist)  — 3D-меш Potato Forest (4 треуг/дерево)
+--   далеко (>= lodDist) — крест-билборд из 2 треуг
+-- Плотность и дистанция переключения настраиваются в GUI.
 local function meshForTrees(samples, side, density, idx)
   if density <= 0 then return nil end
   local mesh = newMesh("level69_tree")
-  local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW   -- 6.7 м от оси
+  local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW
   local spacing = lerp(22.0, 4.5, density/10)
   local target = lerp(0.0, 1.0, density/10)
+  local lodDist = SETTINGS.lodDistance or 120
+
+  local function groundDropFor(off)
+    return -PROFILE.shoulderDrop - PROFILE.slopeDrop*math.min(1, (math.abs(off)-treeline)/PROFILE.slopeW)
+  end
+
   local s = samples[1].s
   local sEnd = samples[#samples].s
   while s < sEnd do
@@ -451,41 +500,42 @@ local function meshForTrees(samples, side, density, idx)
       for i = 1, #samples-1 do
         if s >= samples[i].s and s <= samples[i+1].s then
           local t = (s - samples[i].s)/math.max(samples[i+1].s - samples[i].s, 0.001)
-          p = {
-            x = lerp(samples[i].x, samples[i+1].x, t),
-            y = lerp(samples[i].y, samples[i+1].y, t),
-            z = lerp(samples[i].z, samples[i+1].z, t),
-            heading = samples[i].heading, grade = samples[i].grade or 0,
-            bank = samples[i].bank or 0, s = s,
-          }
+          p = { x = lerp(samples[i].x, samples[i+1].x, t),
+                y = lerp(samples[i].y, samples[i+1].y, t),
+                z = lerp(samples[i].z, samples[i+1].z, t),
+                heading = samples[i].heading, grade = samples[i].grade or 0, s = s }
           break
         end
       end
       if p then
         local right, up = frameAt(p)
-        -- первый ряд сразу за травой (9 м от оси), дальше 3 ряда вглубь
         local row = math.floor(hash(idx*3.3+s+side)*4)
         local off = side*(treeline + 2.3 + row*6.5)
-        -- высота земли на откосе падает: компенсируем, чтобы ствол стоял на траве
-        local groundDrop = -PROFILE.shoulderDrop - PROFILE.slopeDrop*math.min(1, (math.abs(off)-treeline)/PROFILE.slopeW)
-        local base = offsetPoint(p, right, up, off, groundDrop - 0.15)
-        local h = 9.0 + hash(idx*5.1+s)*9.0     -- 9..18 м
-        local w = h*0.42                         -- пропорция текстуры 1:2
-        -- билборд крестом: 2 плоскости под 90°
-        for rot = 0, 1 do
-          local a = rot*math.pi*0.5
-          local dx, dy = math.cos(a), math.sin(a)
-          local n = {x=-dy*0.3, y=dx*0.3, z=1}
-          local b1 = {x=base.x - dx*w*0.5, y=base.y - dy*w*0.5, z=base.z}
-          local b2 = {x=base.x + dx*w*0.5, y=base.y + dy*w*0.5, z=base.z}
-          local t1 = {x=b1.x, y=b1.y, z=base.z+h}
-          local t2 = {x=b2.x, y=b2.y, z=base.z+h}
-          local i0 = addVertex(mesh, b1, 0, 1, n)
-          local i1 = addVertex(mesh, b2, 1, 1, n)
-          local i2 = addVertex(mesh, t2, 1, 0, n)
-          local i3 = addVertex(mesh, t1, 0, 0, n)
-          tri(mesh, i0, i2, i1)
-          tri(mesh, i0, i3, i2)
+        local gd = groundDropFor(off)
+        local base = offsetPoint(p, right, up, off, gd - 0.15)
+        local hgt = 9.0 + hash(idx*5.1+s)*9.0
+        local scale = hgt / PF_TREE.H
+
+        -- расстояние от начала чанка (грубая оценка для выбора LOD)
+        local distFromCam = math.abs(s - (SETTINGS._camS or s))
+        if distFromCam < lodDist then
+          addPFTree(mesh, base, hash(idx*9.9+s)*6.2831, scale, up)
+        else
+          -- далёкий крест-билборд: 2 плоскости, 4 треуг... нет, 2 треуг
+          local w = hgt*0.42
+          for rot = 0, 1 do
+            local a = rot*math.pi*0.5
+            local dx, dy = math.cos(a), math.sin(a)
+            local n = {x=-dy*0.3, y=dx*0.3, z=1}
+            local b1 = {x=base.x - dx*w*0.5, y=base.y - dy*w*0.5, z=base.z}
+            local b2 = {x=base.x + dx*w*0.5, y=base.y + dy*w*0.5, z=base.z}
+            local i0 = addVertex(mesh, b1, 0, 1, n)
+            local i1 = addVertex(mesh, b2, 1, 1, n)
+            local i2 = addVertex(mesh, {x=b2.x, y=b2.y, z=base.z+hgt}, 1, 0, n)
+            local i3 = addVertex(mesh, {x=b1.x, y=b1.y, z=base.z+hgt}, 0, 0, n)
+            tri(mesh, i0, i2, i1)
+            tri(mesh, i0, i3, i2)
+          end
         end
       end
     end
@@ -727,6 +777,7 @@ local function renderSettingsContents()
   im.Separator()
   im.Text("МИР")
   sliderInt("treeDensity", "Плотность деревьев (0..10)", 0, 10)
+  sliderFloat("lodDistance", "LOD деревьев (м)", 30, 400)
   sliderFloat("fogVisibility", "Туман: видимость (м)", 100, 2000)
   sliderFloat("timeOfDay", "Время суток (час)", 0, 24)
   im.Separator()
@@ -779,7 +830,7 @@ local function update(dtReal, dtSim, dtRaw)
 end
 
 function M.onExtensionLoaded()
-  log("I","level69","GE extension loaded")
+  log("I","level69","GE extension loaded v"..MOD_VERSION)
 end
 
 function M.setupEnvironment()
@@ -800,6 +851,16 @@ function M.setupEnvironment()
 end
 
 function M.start()
+  -- страховка: если материалы не загрузились, меши будут невидимы.
+  -- Причина почти всегда — несколько версий мода в mods одновременно.
+  local missing = {}
+  for _, name in ipairs({"level69_road","level69_edge","level69_terrain","level69_tree"}) do
+    if not scenetree.findObject(name) then missing[#missing+1] = name end
+  end
+  if #missing > 0 then
+    log("W","level69","ВНИМАНИЕ: нет материалов: "..table.concat(missing,", ")..
+      " — в mods лежат СТАРЫЕ версии level-69. Удали все кроме последней и перезапусти игру!")
+  end
   if active and next(chunks) then return true end
   if not scenetree or not scenetree.MissionGroup then
     log("E","level69","MissionGroup not found")
@@ -808,7 +869,7 @@ function M.start()
   M.setupEnvironment()
   rebuild()
   local n = 0; for _ in pairs(chunks) do n = n + 1 end
-  log("I","level69","started; chunks="..tostring(n))
+  log("I","level69","started v"..MOD_VERSION.."; chunks="..tostring(n))
   return true
 end
 
