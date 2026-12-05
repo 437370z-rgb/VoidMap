@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.8"
+local MOD_VERSION = "0.4.9"
 local M = {}
 M.dependencies = {"ui_imgui", "core_input"}
 local im = ui_imgui
@@ -589,6 +589,30 @@ local PF_TREE = {
   },
 }
 
+-- БИЛБОРД ДЕРЕВА для дальнего LOD.
+-- ВАЖНО: раньше эта функция ВЫЗЫВАЛАСЬ в meshForTrees, но НЕ БЫЛА ОПРЕДЕЛЕНА.
+-- Это была мина: любое дерево дальше lodDistance роняло построение чанка.
+-- Две скрещённые плоскости с текстурой PF-дерева, 4 треугольника вместо 36.
+local function addTreeBillboard(mesh, base, yaw, hgt, wgt, upv)
+  local hw = wgt * 0.5
+  local cy, sy = math.cos(yaw), math.sin(yaw)
+  -- две перпендикулярные плоскости (крест) — не выглядит плоским с любого угла
+  local planes = { {cy, sy}, {-sy, cy} }
+  for _, d in ipairs(planes) do
+    local dx, dy = d[1]*hw, d[2]*hw
+    local a = addVertex(mesh, {x=base.x-dx, y=base.y-dy, z=base.z},     0.0, 1.0, upv)
+    local b = addVertex(mesh, {x=base.x+dx, y=base.y+dy, z=base.z},     1.0, 1.0, upv)
+    local c = addVertex(mesh, {x=base.x+dx, y=base.y+dy, z=base.z+hgt}, 1.0, 0.0, upv)
+    local e = addVertex(mesh, {x=base.x-dx, y=base.y-dy, z=base.z+hgt}, 0.0, 0.0, upv)
+    mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
+    mesh.faces[#mesh.faces+1] = {v=b,u=b,n=b}
+    mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
+    mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
+    mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
+    mesh.faces[#mesh.faces+1] = {v=e,u=e,n=e}
+  end
+end
+
 -- Одно дерево: base (мир), yaw, ВЫСОТА в метрах. Стойки всегда вертикальны —
 -- XY поворачиваем только вокруг Z, высоту масштабируем отдельно.
 local function addPFTree(mesh, base, yaw, hgt, upv)
@@ -627,7 +651,6 @@ local function meshForTrees(samples, side, density, idx)
   local spacerBase = lerp(6.0, 1.5, density/10)
   local target = lerp(0.15, 1.0, density/10)
   local lodDist = SETTINGS.lodDistance or 120
-  local camS = SETTINGS._camS
 
   local s = samples[1].s
   local sEnd = samples[#samples].s
@@ -656,7 +679,14 @@ local function meshForTrees(samples, side, density, idx)
       local base = offsetPoint(P, right, up, off, -PROFILE.shoulderDrop)
       local yaw = hash(idx*9.9+s)*6.2831
 
-      local camDist = camS and math.abs(s - camS) or 0
+      -- LOD по РЕАЛЬНОМУ расстоянию от машины (раньше camS всегда был nil,
+      -- и вся ветка билбордов была мертва). Если машины нет — всё PF-мешами.
+      local camDist = 0
+      local cx, cy = SETTINGS._camPosX, SETTINGS._camPosY
+      if cx then
+        local ddx, ddy = base.x - cx, base.y - cy
+        camDist = math.sqrt(ddx*ddx + ddy*ddy)
+      end
       if camDist < lodDist then
         addPFTree(mesh, base, yaw, hgt, up)
       else
@@ -778,16 +808,16 @@ local function spawnObject(name)
   return obj
 end
 
--- Удалить объект и физически выкинуть его из scenetree.
--- ProceduralMesh:delete() один не всегда убирает объект из дерева миссии ->
--- после нескольких R на карте копился мусор (баг юзера с веером).
+-- Удалить объект.
+-- ВАЖНО: только ОДИН вызов delete(). Раньше было obj:delete() + obj.obj:delete() -
+-- второй бил по уже освобождённому SceneObject, а движок может отдать этот
+-- адрес новому объекту -> удалялся ЧУЖОЙ только что созданный чанк
+-- (дорога пропадала кусками). Один delete() - как в рабочем BeamNG.Earth.
 local function destroyObject(obj)
   if not obj then return end
-  -- эталон BeamNG.Earth: удаление = obj:delete() (объект удаляется из дерева сам)
+  if obj.__deleted then return end
+  obj.__deleted = true
   pcall(function() obj:delete() end)
-  if obj.obj then
-    pcall(function() obj.obj:delete() end)
-  end
 end
 
 -- Аварийная зачистка: перебрать дерево миссии и снести ВСЁ с префиксом level69_.
@@ -831,7 +861,11 @@ local function buildChunk(index, s0, s1)
   end
   if #samples < 2 then return end
 
-  local obj = spawnObject("level69_chunk_"..tostring(index))
+  -- АТОМАРНО. Раньше объект спавнился ДО построения мешей: если построение
+  -- падало (например addTreeBillboard = nil), объект оставался в сцене
+  -- навсегда ("зомби": белый wireframe и фиолетовые клетки на скрине юзера),
+  -- а chunks[index] не выставлялся -> стриминг пытался строить снова и снова
+  -- и плодил копии. Теперь сначала считаем ВСЕ меши, потом создаём объекты.
   local meshes = {}
 
   -- профиль Potato Forest: асфальт 9м + обочины 2.2м + трава 9м с двух сторон
@@ -840,9 +874,6 @@ local function buildChunk(index, s0, s1)
   meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge", samplesAll)
   meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain", samplesAll)
   meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain", samplesAll)
-
-  obj:createMesh({ meshes })
-  chunks[index] = { object = obj, s0 = s0, s1 = s1 }
 
   -- ВИЗУАЛ БЕЗ КОЛЛИЗИИ: деревья и стена — отдельный объект.
   -- Причина: двусторонние плоскости в одном коллизионном меше с дорогой
@@ -856,15 +887,95 @@ local function buildChunk(index, s0, s1)
     vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
     vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
   end
-  -- очистим nil
   local vm = {}
   for _,x in ipairs(vismeshes) do if x then vm[#vm+1]=x end end
+
+  -- ---- только теперь создаём объекты (всё посчитано, падать уже нечему) ----
+  local obj = spawnObject("level69_chunk_"..tostring(index))
+  local okMesh, errMesh = pcall(function() obj:createMesh({ meshes }) end)
+  if not okMesh then
+    -- не оставляем полу-объект в сцене
+    destroyObject(obj)
+    for i = #ALL_OBJECTS, 1, -1 do
+      if ALL_OBJECTS[i] == obj then table.remove(ALL_OBJECTS, i) end
+    end
+    error(errMesh)
+  end
+  chunks[index] = { object = obj, s0 = s0, s1 = s1 }
+
+  -- запомним, строился ли визуал издалека (все деревья - билборды).
+  -- Когда машина подъедет ближе lodDistance, визуал пересоберётся в PF-меши.
+  local lo, hi = SETTINGS.lodDistance or 120, nil
+  do
+    local mx = (s0 + s1) * 0.5
+    local d = mx - (lastPlayerS or 0)
+    if d < 0 then d = -d end
+    chunks[index].visFar = d > lo
+  end
+
   if #vm > 0 then
     local vo = spawnObject("level69_vis_"..tostring(index))
-    vo:createMesh({ vm })
-    chunks[index].visObject = vo
+    local okVis, errVis = pcall(function() vo:createMesh({ vm }) end)
+    if okVis then
+      chunks[index].visObject = vo
+    else
+      -- лес не построился — дорога всё равно есть, просто без деревьев в этом чанке
+      destroyObject(vo)
+      for i = #ALL_OBJECTS, 1, -1 do
+        if ALL_OBJECTS[i] == vo then table.remove(ALL_OBJECTS, i) end
+      end
+      log("W","level69","vis mesh failed for chunk "..tostring(index)..": "..tostring(errVis or "?"))
+    end
   end
   collisionDirty = true
+end
+
+-- Пересобрать ТОЛЬКО визуал чанка (деревья/стена), дорогу не трогаем.
+-- Нужно для LOD: чанк, построенный издалека, ставит билборды; подъехали —
+-- меняем на нормальные PF-меши. Дорога при этом не пересоздаётся,
+-- машина не проваливается.
+local function rebuildVis(index)
+  local c = chunks[index]
+  if not c then return end
+  local s0, s1 = c.s0, c.s1
+  local pad = SETTINGS.meshStep * 2
+  ensurePath(s1 + pad)
+  ensurePathBack(s0 - pad)
+  local samplesAll = samplePath(s0, s1)
+  local samples = {}
+  for _, sp in ipairs(samplesAll) do
+    if not sp.phantom then samples[#samples+1] = sp end
+  end
+  if #samples < 2 then return end
+
+  local vismeshes = {}
+  if SETTINGS.treeWall ~= false then
+    vismeshes[#vismeshes+1] = meshForTreeWall(samples, -1)
+    vismeshes[#vismeshes+1] = meshForTreeWall(samples,  1)
+  end
+  if SETTINGS.treeDensity > 0 then
+    vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
+    vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
+  end
+  local vm = {}
+  for _,x in ipairs(vismeshes) do if x then vm[#vm+1] = x end end
+
+  destroyObject(c.visObject)
+  c.visObject = nil
+  if #vm > 0 then
+    local vo = spawnObject("level69_vis_hi_"..tostring(index))
+    local okVis, errVis = pcall(function() vo:createMesh({ vm }) end)
+    if okVis then
+      c.visObject = vo
+    else
+      destroyObject(vo)
+      for i = #ALL_OBJECTS, 1, -1 do
+        if ALL_OBJECTS[i] == vo then table.remove(ALL_OBJECTS, i) end
+      end
+      log("W","level69","relod failed for chunk "..tostring(index)..": "..tostring(errVis))
+    end
+  end
+  c.visFar = false
 end
 
 local function deleteChunk(index)
@@ -1002,6 +1113,22 @@ local function streamAndTrim()
     i = i + 1
     if i > 400 then break end
   end
+  -- LOD: чанки, построенные издалека, при приближении получают PF-меши.
+  -- Не больше одного за тик, чтобы не было рывка.
+  do
+    local lodD = SETTINGS.lodDistance or 120
+    local best, bestD = nil, nil
+    for i, c in pairs(chunks) do
+      if c.visFar then
+        local mid = (c.s0 + c.s1) * 0.5
+        local d = mid - s
+        if d < 0 then d = -d end
+        if d <= lodD + 150 and (not bestD or d < bestD) then best, bestD = i, d end
+      end
+    end
+    if best then pcall(rebuildVis, best) end
+  end
+
   if built > 0 then pcall(function() if be and be.reloadCollision ~= nil then be:reloadCollision() end end) end
 
   -- Удаляем только когда впереди УЖЕ есть запас.
@@ -1181,6 +1308,15 @@ local function update(dtReal, dtSim, dtRaw)
     return
   end
   local now = os.clock()
+  -- позиция машины в мире: нужна meshForTrees для LOD деревьев.
+  -- Без этого ВСЯ ветка билбордов не работала (слайдер "LOD" был мёртвым).
+  pcall(function()
+    local veh = be and be:getPlayerVehicle(0)
+    if veh then
+      local pos = veh:getPosition()
+      SETTINGS._camPosX, SETTINGS._camPosY = pos.x, pos.y
+    end
+  end)
   if now - lastBuildTime >= 0.15 then
     lastBuildTime = now
     local okS, errS = pcall(streamAndTrim)
