@@ -305,16 +305,18 @@ end
 -- МЕШИ
 -- ============================================================
 local function newMesh(material)
-  return {verts={}, uvs={}, normals={}, faces={}, material=material, count=0}
+  return {verts={}, uvs={}, normals={}, faces={}, material=material}
 end
 
 local function addVertex(mesh, p, u, v, n)
-  local id = mesh.count
-  mesh.verts[id+1] = {x=p.x, y=p.y, z=p.z}
-  mesh.uvs[id+1]   = {u=u, v=v}
-  mesh.normals[id+1] = {x=n.x, y=n.y, z=n.z}
-  mesh.count = id+1
-  return id
+  -- Индексы в faces 0-based (проверено по рабочему коду BeamNG.Earth):
+  -- данные лежат в verts[idx+1] (Lua-массивы 1-based), а face.v = idx.
+  local idx0 = #mesh.verts
+  local k = idx0 + 1
+  mesh.verts[k]   = {x=p.x, y=p.y, z=p.z}
+  mesh.uvs[k]     = {u=u, v=v}
+  mesh.normals[k] = {x=n.x, y=n.y, z=n.z}
+  return idx0
 end
 
 local function tri(mesh, a,b,c)
@@ -530,7 +532,7 @@ local function buildChunk(index, s0, s1)
     if t2 then meshes[#meshes+1] = t2 end
   end
 
-  obj:createMesh(meshes)
+  obj:createMesh({ meshes })  -- { {submesh1, submesh2, ...} } = один LOD
   chunks[index] = { object = obj, s0 = s0, s1 = s1 }
   collisionDirty = true
 end
