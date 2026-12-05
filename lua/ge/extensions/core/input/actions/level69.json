@@ -7,7 +7,7 @@
     "actionMap": "Normal",
     "title": "level-69: новая трасса",
     "desc": "Генерирует бесконечную дорогу заново (новая случайная трасса).",
-    "onDown": "extensions.level69 and extensions.level69.regenerateByKey and extensions.level69.regenerateByKey()"
+    "onDown": "if extensions.level69 and extensions.level69.regenerateByKey then extensions.level69.regenerateByKey() end"
   },
   "level69_toggleui": {
     "cat": "gameplay",
@@ -17,6 +17,6 @@
     "actionMap": "Normal",
     "title": "level-69: окно настроек",
     "desc": "Показать/скрыть панель настроек level-69.",
-    "onDown": "extensions.level69 and extensions.level69.toggleUI and extensions.level69.toggleUI()"
+    "onDown": "if extensions.level69 and extensions.level69.toggleUI then extensions.level69.toggleUI() end"
   }
 }

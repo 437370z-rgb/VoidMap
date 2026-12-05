@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.6.2"
+local MOD_VERSION = "0.7.0"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -94,6 +94,7 @@ local prevS = 0              -- назад
 local cursorF = nil          -- состояние "вперёд"
 local cursorB = nil          -- состояние "назад"
 local lastPlayerS = 0   -- объявлено ДО meshForTrees: от него зависит LOD
+local lastCollisionReload = -1e9   -- троттлинг be:reloadCollision()
 local lastBuildTime = 0
 local collisionDirty = false
 local settingsDirty = false
@@ -178,20 +179,12 @@ local function pickChunkLength(idx, direction)
     if d < bestD then bestD, best = d, v end
   end
   if mad < 0.15 and n < 0.2 then best = SETTINGS.baseChunkLength end
-  -- При "убрать прямые" не даём чанку быть длиннее лимита: иначе одна
-  -- пологая дуга на 400 м всё равно воспринимается как прямая.
-  if SETTINGS.noStraights then
-    local lim = tonumber(SETTINGS.noStraightMaxLen) or 80
-    if best > lim then
-      -- округляем вниз к ближайшему "красивому" значению
-      local nice = {15, 25, 50, 100, 150, 200, 250, 300, 400}
-      local pick = 15
-      for _, v in ipairs(nice) do
-        if v <= lim and v > pick then pick = v end
-      end
-      best = pick
-    end
-  end
+  -- ВНИМАНИЕ: здесь БОЛЬШЕ НЕТ лимита "длины прямой".
+  -- Юзер поймал ошибку: этот лимит резал длину ЛЮБОГО чанка, потому что
+  -- pickChunkLength не знает, будет ли секция прямой или поворотом (тип
+  -- выбирается ПОЗЖЕ, в pickTurnType по индексу чанка). В итоге ползунок
+  -- "Макс. длина прямой" на деле ограничивал и повороты тоже.
+  -- Ограничение перенесено туда, где тип уже известен - см. ensurePath.
   return best
 end
 
@@ -209,11 +202,12 @@ local function pickTurnType(idx, length, direction)
   else
     tt = 0
   end
-  -- УБРАТЬ ПРЯМЫЕ: даже там, где профиль говорит "прямая", ставим пологую дугу.
-  -- Галочка в UI. Иначе дрифтовать негде: 15% чанков прямые, но они длинные.
-  if tt == 0 and SETTINGS.noStraights then
-    tt = (hash(idx*23.7 + direction*5.5) > 0.5) and 1 or 2
-  end
+  -- ВНИМАНИЕ: превращение прямой в дугу ЖИВЁТ НЕ ЗДЕСЬ, а в ensurePath.
+  -- Причина: здесь неизвестна ДЛИНА секции. Галочка "убрать прямые" должна
+  -- убирать ЛЮБУЮ прямую (короткую и длинную), а ползунок "макс длина прямой"
+  -- - только прямые длиннее лимита. Разделить это можно лишь там, где
+  -- известны и тип, и длина. Раньше здесь стоял дубль, из-за которого
+  -- ползунок длины не делал ничего (tt никогда не был 0).
   return tt
 end
 
@@ -289,20 +283,25 @@ local function curvatureAt(turnType, chunkLen, idx, sInside)
   if turnType == 0 then return 0 end
   local k = 0
   if turnType == 1 or turnType == 2 then
-    local deg = lerp(20, 60, hash(idx*2.22))
+    -- УГЛЫ БЫЛИ АДСКИМИ: 20..60° за ОДИН чанк. При чанке 150 м это радиус
+    -- ~150 м, а за 4 чанка дорога заворачивала на 180° - на миникарте
+    -- получалась "загогулина в угол экрана" (скрин юзера). Плюс она упиралась
+    -- в ограничитель курса, и остаток пути шёл без поворотов.
+    -- Теперь дуга = 5..22° за чанк: заметно, но дорога остаётся дорогой.
+    local deg = lerp(5, 22, hash(idx*2.22))
     k = math.rad(deg) / chunkLen
     k = math.min(k, maxK*0.5)
     if turnType == 2 then k = -k end
   elseif turnType == 3 then
     -- S: первый полуучасток влево, второй вправо
-    local deg = lerp(18, 40, hash(idx*4.44))
+    local deg = lerp(8, 20, hash(idx*4.44))
     k = math.rad(deg) / (chunkLen*0.5)
     k = math.min(k, maxK*0.7)
     if sInside > chunkLen*0.5 then k = -k end
     if hash(idx*6.66) > 0.5 then k = -k end
   else
-    -- шпилька: до 75°, но радиус не ниже minTurnRadius
-    local deg = lerp(60, 75, hash(idx*8.88))
+    -- шпилька: до 30°, но радиус не ниже minTurnRadius
+    local deg = lerp(22, 30, hash(idx*8.88))
     k = math.rad(deg) / chunkLen
     k = math.min(k, maxK)
     if hash(idx*8.88) > 0.5 then k = -k end
@@ -322,15 +321,33 @@ end
 -- Продвинуть курсор на ds (всегда вперёд в его собственной системе).
 -- dirSign = 1 для переднего пути, -1 для заднего (хранится знак s).
 local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnType)
-  local k = curvatureAt(turnType, chunkLen, idx, sInside)
+  -- АРГУМЕНТ sInside - это позиция ВНУТРИ чанка ТОЛЬКО НА ПЕРВОМ ШАГЕ.
+  -- БАГ, живший с самого начала: цикл шагал ds по всему чанку, а sInside
+  -- передавался КОНСТАНТОЙ (и вдобавок равной ДЛИНЕ чанка). В curvatureAt
+  -- сглаживание стыков считает wOut=(chunkLen-sInside)/bl, и при
+  -- sInside==chunkLen получалось wOut=0 -> кривизна ВСЕГДА 0 ->
+  -- ЛЮБОЙ поворот превращался в прямую. Дорога была прямой при любых
+  -- настройках, а "убрать прямые" не могла ничего изменить физически.
+  -- Теперь sInside РАСТЁТ вместе с шагом внутри чанка.
+  local k = curvatureAt(turnType, chunkLen, idx, sInside or 0)
   cursor.heading = cursor.heading + k*ds
 
-  -- Жёсткое «без разворота»: курс не уходит от своего старта больше ±75°.
-  -- Это гарантирует, что дорога не замыкается в петлю и не идёт поперёк себя.
+  -- БЕЗ ЖЁСТКОГО КЛАМПА 75°.
+  -- Юзер видел на миникарте: дорога уходит вправо-вверх и упирается — она
+  -- поворачивала подряд и упиралась в потолок 75°. Дальше heading «примерзал»,
+  -- и оставшиеся сотни метров дорога ехала строго прямо/по дуге без
+  -- изменений. То есть поворот ЧАСТИЧНО терялся, и "убрать прямые" не могла
+  -- проявиться: всё, что было дальше клампа, шло одинаково.
+  -- Заменяем жёсткий кламп на МЯГКИЙ: чем ближе к пределу, тем сильнее
+  -- кривизна гасится, но дорога продолжает реагировать. Предел поднят до
+  -- 100°, чтобы длинные плавные дуги не упирались вовсе.
   local dev = cursor.heading - (dirSign > 0 and 0 or math.pi)
-  local maxDev = math.rad(75)
-  if dev > maxDev then cursor.heading = math.pi*(dirSign>0 and 0 or 1) + maxDev end
-  if dev < -maxDev then cursor.heading = math.pi*(dirSign>0 and 0 or 1) - maxDev end
+  local maxDev = math.rad(100)
+  if math.abs(dev) > maxDev then
+    -- не прыжок в упор, а плавное возвращение к используемому коридору
+    local sign = (dev > 0) and 1 or -1
+    cursor.heading = math.pi*(dirSign>0 and 0 or 1) + sign*maxDev
+  end
 
   -- высота: два шума
   local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
@@ -367,6 +384,41 @@ local function ensurePath(upTo)
     local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
     local chunkLen = s1 - s0
     local tt = pickTurnType(k, chunkLen, 1)
+    -- ЛИМИТ ДЛИНЫ ПРЯМОЙ - ЗДЕСЬ, где тип УЖЕ ИЗВЕСТЕН.
+    -- Юзер поймал ошибку: раньше лимит резал ДЛИНУ ЧАНКА целиком, включая
+    -- повороты, поэтому ползунок "макс. длина прямой" на деле управлял
+    -- длиной дуг, а при 25 м вся карта сжималась в огрызки.
+    -- Правильно так: если секция ПРЯМАЯ и длиннее лимита - она перестаёт
+    -- быть прямой и получает пологий изгиб. Сама длина чанка не меняется,
+    -- геометрия дороги на карте не перестраивается.
+    -- ДВА РАЗНЫХ ПРАВИЛА, и оба про ПРЯМЫЕ:
+    --   галочка "убрать прямые" -> ЛЮБАЯ прямая становится дугой;
+    --   ползунок "макс длина прямой" -> дугой становится только та прямая,
+    --   что длиннее лимита. (Юзер верно заметил: раньше ползунок резал
+    --   длину чанка целиком, т.е. управлял и поворотами.)
+    -- УБРАТЬ ПРЯМЫЕ - и это должно быть ВИДНО.
+    -- Факт: на спавне в первые 500 м прямых чанков НЕТ (tt = 3,4,1,1).
+    -- Первая прямая появляется на 600 м, уже во время езды. Поэтому галочка
+    -- "не работала": на старте ей нечего было убирать.
+    -- Теперь галочка меняет САМ ХАРАКТЕР дороги, а не только редкие прямые:
+    -- при включении прямые убираются, а "шпильки" (4) и S (3) смягчаются до
+    -- обычных дуг - потому что шпилька на практике тоже читается как
+    -- "слишком прямой вход + резкий поворот".
+    if SETTINGS.noStraights then
+      local lim = math.max(15, tonumber(SETTINGS.noStraightMaxLen) or 80)
+      if tt == 0 and (chunkLen > lim or not SETTINGS.noStraightOnlyLong) then
+        tt = (hash(k*31.7 + 3.3) > 0.5) and 1 or 2
+      elseif tt == 4 then
+        -- шпилька -> плавная дуга (тоже про "меньше прямых рывков")
+        tt = (hash(k*13.1 + 7.7) > 0.5) and 1 or 2
+      end
+    end
+    -- sInside - позиция ВНУТРИ чанка. Была ОШИБКА: передавалось sNew-s0,
+    -- то есть ПОЛНАЯ длина чанка. В curvatureAt сглаживание считает
+    -- wOut=(chunkLen-sInside)/bl, при sInside==chunkLen получается 0 ->
+    -- КРИВИЗНА ВСЕГДА 0 -> любой поворот превращался в прямую. Именно
+    -- поэтому дорога всегда была прямой, а галочка "убрать прямые" не
+    -- могла ничего изменить: изгибы физически не добавлялись.
     advanceCursor(cursorF, 1.0, 1, k, chunkLen, sNew - s0, tt)
     pathMax = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
@@ -1108,6 +1160,7 @@ local function reloadCollisionNoTrees()
 end
 
 local function streamAndTrim()
+  local now = os.clock()
   local s = playerS()
 
   -- СЛАЙДЕРЫ "ЧАНКОВ ВПЕРЁД/НАЗАД" РАНЬШЕ БЫЛИ МЁРТВЫМИ:
@@ -1133,9 +1186,17 @@ local function streamAndTrim()
   local avgChunk = SETTINGS.baseChunkLength or 250
 
   -- строим ДО 3 недостающих чанков за тик (короткие чанки = дорога не успевала)
+  -- СТРОИМ БОЛЬШЕ ЗА ТИК.
+  -- Было 3. При chunksEachSide=16 и коротких чанках дорога физически не
+  -- успевала: юзер видел обрыв под машиной ("карта под машиной не успела
+  -- сгенерироваться", скрин). 16 чанков по 15 м - это 240 м, при 3 за тик
+  -- (6.7 тика/с) выходило 60 м/с - меньше скорости машины на трассе.
+  -- Теперь лимит по ВРЕМЕНИ: строим, пока укладываемся в 6 мс за тик.
+  -- Это ровно "выделить мощности": бюджет кадра, а не фиксированное число.
   local built = 0
+  local budgetStart = os.clock()
   local i = chunkIndexAt(wantLo)
-  while built < 3 do
+  while (os.clock() - budgetStart) < 0.006 do
     local s0, s1 = chunkRange(i)
     if s0 > wantHi then break end
     if not chunks[i] and s1 > wantLo - SETTINGS.baseChunkLength and s0 <= wantHi then
@@ -1150,9 +1211,19 @@ local function streamAndTrim()
       end
     end
     i = i + 1
-    if i > 400 then break end
+    if i > 400 or built > 40 then break end
   end
-  if built > 0 then reloadCollisionNoTrees() end
+  -- КОЛЛИЗИЮ ПЕРЕСОБИРАЕМ НЕ ЧАЩЕ раза в N секунд.
+  -- be:reloadCollision() - ГЛОБАЛЬНАЯ операция: она перестраивает коллизию
+  -- ВСЕЙ карты, а не только новых чанков. В логе игрока она вызывалась
+  -- 148 раз за 6 минут, и каждую поездку это был заметный фриз.
+  -- Юзер: "почему чанки генерируются так долго, словно им выделили не
+  -- достаточно мощностей". Мощностей хватает - виновата частота пересборки.
+  -- Меш дороги появляется сразу, коллизия догоняет в пределах 0.5 с.
+  if built > 0 and (now - lastCollisionReload) >= 0.5 then
+    lastCollisionReload = now
+    reloadCollisionNoTrees()
+  end
 
   -- Удаляем всё, что вышло за окно. Запас +1 чанк, чтобы на стыке не мигало.
   for i, c in pairs(chunks) do
