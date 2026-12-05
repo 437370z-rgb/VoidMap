@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.1"
+local MOD_VERSION = "0.8.2"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -53,7 +53,7 @@ local CFG = {
   -- чередуется - это и есть перекладки. Радиус выводится из скорости по
   -- физике сцепления, а не задаётся руками.
   driftMode   = false,
-  driftRadius = 150,       -- м: радиус дуг НАПРЯМУЮ (10..5000). Юзер подбирает
+  driftRadius = 30,        -- м: радиус дуг НАПРЯМУЮ (10..100). Юзер подбирает
                            -- минимум/максимум сам: что на ползунке, то и на
                            -- дороге, без пересчёта и без разброса.
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
@@ -181,45 +181,27 @@ M.deriveFromSeed = deriveFromSeed
 --   * никакого разброса +-33% между секциями - все секции ровно R;
 --   * 10 м - нижняя граница для замера (пол будут искать руками);
 --   * 5000 м - верхняя.
-local DRIFT_R_UI_MIN, DRIFT_R_UI_MAX = 10, 5000
+local DRIFT_R_UI_MIN, DRIFT_R_UI_MAX = 10, 100
+-- КАЖДЫЙ ПОВОРОТ - РОВНО 90 ГРАДУСОВ (требование юзера для замера минимума).
+-- Отсюда всё и выводится: длина секции = R*(pi/2), кривизна = (pi/2)/длина.
+local TURN90 = math.pi/2
 
--- Радиус сектора: ровно значение ползунка.
--- Параметры сохранены - вызовы по коду не меняются.
+-- Радиус сектора: ровно значение ползунка (оно же - желаемый радиус).
 local function driftSegRadius(segStartS, direction)
-  return clamp(tonumber(SETTINGS.driftRadius) or 150,
+  return clamp(tonumber(SETTINGS.driftRadius) or 30,
                DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
 end
 
--- Длина сектора при дрифт-режиме: столько метров, чтобы на радиусе R углы
--- получались 20..70 градусов. Короткая секция+большой радиус = незаметный
--- поворот; длинная секция+малый радиус = замкнутая петля.
+-- Длина секции ПОД ПОВОРОТ РОВНО 90 ГРАДУСОВ: L = R*pi/2.
+-- Округляем до целого метра, потому что путь квантован по 1 м
+-- (pathX[s] при целом s). Кривизна затем берётся как (pi/2)/L - угол
+-- поворота выходит ТОЧНО 90°, а фактический радиус = L/(pi/2) отличается
+-- от ползунка на: R=10 -> 10.19 м (+1.9%), R=30 -> 29.92 (-0.3%),
+-- R=100 -> 99.95 (-0.05%). То есть ползунок остаётся честным.
 local function driftChunkLength(idx, direction, R)
-  -- ДЛИНА СЕКЦИИ РАСТЁТ ВМЕСТЕ С РАДИУСОМ, без жёсткого потолка 400.
-  -- Замер показал: до 240 км/ч радиус совпадает с расчётным в пределах 3%,
-  -- а на 400 и 600 выходило ровно ВДВОЕ меньше (674 вместо 1258).
-  -- Причина: секция ограничивалась 800 м, а дуга R=1258 за 800 м
-  -- поворачивает только на 36° - угол короче, чем должен быть сектор.
-  -- Теперь потолок зависит от радиуса: секция = 18..45° дуги, как и надо,
-  -- ограничение сверху только защитное (2000 м на одну секцию).
-  -- Кап секции масштабируется с радиусом. 2000 м хватало до R~2500:
-  -- при R=5000 дуга 45° - это 3927 м, и старый кап резал секцию до 23°.
-  -- Теперь кап = 1.2*45°-дуги, но не меньше 2000 и не больше 12000 м
-  -- (12000/6 м шага = 2000 точек сетки, это терпимо и только на R>=5000).
-  local capLen = clamp(R * math.rad(45) * 1.2, 2000, 12000)
-  local lo = clamp(R * math.rad(18), 50, capLen)
-  local hi = clamp(R * math.rad(45), 50, capLen)
-  if hi < lo then hi = lo end
-  local r = hash(idx*8.33 + direction*21.7)
-  local len = lerp(lo, hi, r)
-  local nice = {50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000,
-                1400, 1800, 2000, 2500, 3000, 3500, 4000, 5000, 6000,
-                7000, 8000, 10000, 12000}
-  local best = nice[1]; local bestD = math.abs(len-best)
-  for _,v in ipairs(nice) do
-    local d = math.abs(len-v)
-    if d < bestD then bestD, best = d, v end
-  end
-  return best
+  local L = math.floor(R * TURN90 + 0.5)
+  if L < 8 then L = 8 end
+  return L
 end
 
 local function pickChunkLength(idx, direction, segStartS)
@@ -363,8 +345,12 @@ local function curvatureAt(turnType, chunkLen, idx, sInside, segStartS)
     local dir = (turnType == 1) and 1 or -1
     -- Направление чередуется по idx, радиус - по idx (внутри одного прохода
     -- idx стабилен, и это главное: оба крыла секции получают один радиус).
-    local R = driftSegRadius(segStartS or idx, 1)
-    local k = (1.0 / R) * dir
+    -- КРИВИЗНА ИЗ ДЛИНЫ СЕКЦИИ, А НЕ ИЗ R НАПРЯМУЮ.
+    -- Длина секции = R*pi/2 (см. driftChunkLength), поэтому (pi/2)/L даёт
+    -- ровно 1/R - но БЕЗ накопленной ошибки округления длины до целых метров.
+    -- Итог: каждая секция поворачивает РОВНО на 90 градусов, как просил юзер.
+    local L = math.max(chunkLen, 1)
+    local k = (TURN90 / L) * dir
     -- СЕКТОР ДОЛЖЕН ПОВЕРНУТЬ РОВНО НА chunkLen/R РАДИАН.
     -- Первая попытка: маленький bl + gain 1/0.62. Это дало ПЕРЕкомпенсацию:
     -- R=50 при L=200 -> 358° вместо 229°, R=113 -> 159° вместо 101°.
@@ -489,7 +475,11 @@ local function ensurePath(upTo)
     local k = 0
     while true do
       ensureFwdChunk(k)
-      if sNew < fwdBounds[k+2] then break end
+      -- ГРАНИЦА СЕКЦИЙ: шаг, ЗАКАНЧИВАЮЩИЙСЯ ровно на стыке, принадлежит
+      -- секции, которая на этом стыке заканчивается (было "<", шаг уходил
+      -- следующей секции). Из-за этого секция теряла один метр кривизны и
+      -- поворот выходил 88.1° вместо 90° при R=30. Стало "<=".
+      if sNew <= fwdBounds[k+2] then break end
       k = k + 1
     end
     local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
@@ -545,7 +535,9 @@ local function ensurePathBack(upTo)
     local k = 0
     while true do
       ensureBwdChunk(k)
-      if sNew > bwdBounds[k+2] then break end
+      -- симметрично вперёд: шаг, встающий ровно на стык, - последний шаг
+      -- этой секции, а не первый следующей
+      if sNew >= bwdBounds[k+2] then break end
       k = k + 1
     end
     local sNeg, sPos = bwdBounds[k+2], bwdBounds[k+1]
@@ -1540,20 +1532,37 @@ local function renderSettingsContents()
       settingsChangedAt = os.clock()
     end
   end
-  -- Ползунок радиуса дуг: 10..5000 м. Никаких скрытых полов и потолков -
-  -- на что юзер поставил, такой радиус и строим. Минимум/максимум он
-  -- подбирает сам замерами, поэтому ползунок обязан быть честным.
+  -- Ползунок радиуса дуг: 10..100 м. Каждый поворот - РОВНО 90 градусов.
+  -- Юзер: "снизь с 5000R до 100R, а то ползунок скачет 18-35 и не настроить
+  -- точнее" + "не могу сказать нормальный радиус, пока каждый поворот не
+  -- будет строго 90 градусов".
+  -- Диапазон 10..100 в окне ~370 px = 0.24 м на пиксель (было 13.5 м при
+  -- 10..5000): шаг настройки стал в 56 раз тоньше.
   if SETTINGS.driftMode then
-    -- ПОЛЗУНОК РАДИУСА В МЕТРАХ: 10..5000 (юзер: "от 10R до 5000R").
-    -- Значение идёт в геометрию как есть, без пересчёта из скорости.
     sliderInt("driftRadius", "Радиус дуг (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
     local R = SETTINGS.driftRadius
+    -- ТОЧНАЯ ПОДСТРОЙКА: ползунок мышью округляет до пикселя, кнопки - ровно 1 м.
+    im.SameLine()
+    if im.Button("-1##radius") then
+      SETTINGS.driftRadius = clamp(R-1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+      settingsDirty = true; settingsChangedAt = os.clock()
+      R = SETTINGS.driftRadius
+    end
+    im.SameLine()
+    if im.Button("+1##radius") then
+      SETTINGS.driftRadius = clamp(R+1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+      settingsDirty = true; settingsChangedAt = os.clock()
+      R = SETTINGS.driftRadius
+    end
     -- БЫЛО ЧЁРНОЕ ОКНО: im.Text() в ImGui принимает printf-ФОРМАТ.
     -- Готовая строка со "%.0f" внутри уходила в формат ВТОРОЙ раз, ImGui
     -- пытался прочитать спецификатор без аргумента -> segfault/чёрный
-    -- квадрат. Проявлялось на значении 20 (R=13.5), где строка появлялась.
-    -- Правильно: TextUnformatted с ОДНИМ аргументом (второй крашит игру).
-    pcall(function() im.TextUnformatted("Радиус дуг: "..tostring(math.floor(R+0.5)).." м") end)
+    -- квадрат. Правильно: TextUnformatted с ОДНИМ аргументом (второй крашит).
+    local L = math.floor(R * math.pi/2 + 0.5)
+    pcall(function()
+      im.TextUnformatted("Радиус дуг: "..tostring(math.floor(R+0.5))
+        .." м | секция "..tostring(L).." м | поворот 90°")
+    end)
   end
 end
 
