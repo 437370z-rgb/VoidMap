@@ -2,7 +2,7 @@
   "title": "level-69",
   "description": "Бесконечное шоссе в лесу. Backrooms Level 69. Профиль дороги и текстуры — 1:1 из Potato Forest.",
   "authors": "Vite Nexon",
-  "version": "0.4.0",
+  "version": "0.4.1",
   "defaultSpawnPointName": "spawn_default",
   "size": [
     1024,

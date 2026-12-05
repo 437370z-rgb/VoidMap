@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.0"
+local MOD_VERSION = "0.4.1"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -360,16 +360,38 @@ end
 --   обочина  2.2 м с уклоном вниз ~0.6 м (гравий/трава)
 --   откос    ещё ~9 м вниз-наружу, трава
 -- Все три полосы идут одним профилем с обеих сторон — дорога симметрична.
+-- У Potato Forest НЕТ откоса: земля плоская, есть только бордюр как склон.
+-- Асфальт 9 м -> бордюр/обочина 2.2 м с падением 0.30 -> ПЛОСКАЯ трава.
 local PROFILE = {
   asphaltHalf = 4.5,
   shoulderW   = 2.2,
   shoulderDrop= 0.30,
   crownRise   = 0.06,   -- центр выше края на 6 см
-  slopeW      = 9.0,
-  slopeDrop   = 2.2,
+  flatGrassW  = 22.0,   -- плоская трава до леса
 }
 
 -- Построить ленту по профилю. offsets[i] = {off, dz, u}
+--
+-- Гарантия видимости: после добавления треугольника проверяем ФАКТИЧЕСКУЮ
+-- нормаль (векторное произведение в мировых координатах) и переворачиваем
+-- порядок вершин, если она смотрит вниз. Так лента видна при любом
+-- направлении пути — и вперёд (heading≈0), и назад (heading≈pi).
+local function triUp(mesh, a, b, c)
+  local va, vb, vc = mesh.verts[a+1], mesh.verts[b+1], mesh.verts[c+1]
+  local ux, uy, uz = vb.x-va.x, vb.y-va.y, vb.z-va.z
+  local vx, vy, vz = vc.x-va.x, vc.y-va.y, vc.z-va.z
+  local nz = ux*vy - uy*vx          -- Z-компонента нормали
+  if nz >= 0 then
+    mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
+    mesh.faces[#mesh.faces+1] = {v=b,u=b,n=b}
+    mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
+  else
+    mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
+    mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
+    mesh.faces[#mesh.faces+1] = {v=b,u=b,n=b}
+  end
+end
+
 local function buildRibbon(samples, offsets, material)
   local mesh = newMesh(material)
   local rows = {}
@@ -381,6 +403,7 @@ local function buildRibbon(samples, offsets, material)
     end
     rows[i] = { pts = pts, n = up, s = p.s }
   end
+
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
     for j = 1, #offsets-1 do
@@ -389,8 +412,8 @@ local function buildRibbon(samples, offsets, material)
       local i1 = addVertex(mesh, A.pts[j+1], u1, A.s/12, A.n)
       local i2 = addVertex(mesh, B.pts[j+1], u1, B.s/12, B.n)
       local i3 = addVertex(mesh, B.pts[j],   u0, B.s/12, B.n)
-      tri(mesh, i0, i2, i1)
-      tri(mesh, i0, i3, i2)
+      triUp(mesh, i0, i2, i1)
+      triUp(mesh, i0, i3, i2)
     end
   end
   return mesh
@@ -421,15 +444,16 @@ local function meshForShoulder(samples, side, material)
   return buildRibbon(samples, offs, material)
 end
 
--- ТРАВА/ОТКОС: от обочины ещё 9 м наружу и 2.2 м вниз, потом "юбка" в пустоту
+-- ПЛОСКАЯ ТРАВА: от обочины 22 м ровно, потом далеко за лесом "юбка" вниз
+-- (нужна только чтобы не было видно край мира сквозь туман)
 local function meshForGrass(samples, side, material)
   local h = PROFILE.asphaltHalf
   local o0 = h + PROFILE.shoulderW
   local offs = {
-    { off = side*o0,                                    dz = -PROFILE.shoulderDrop,                 u = 0.0 },
-    { off = side*(o0 + PROFILE.slopeW*0.5),             dz = -PROFILE.shoulderDrop - PROFILE.slopeDrop*0.5, u = 0.5 },
-    { off = side*(o0 + PROFILE.slopeW),                 dz = -PROFILE.shoulderDrop - PROFILE.slopeDrop,     u = 1.0 },
-    { off = side*(o0 + PROFILE.slopeW + 18),            dz = -PROFILE.shoulderDrop - PROFILE.slopeDrop - 12, u = 1.5 },
+    { off = side*o0,                                        dz = -PROFILE.shoulderDrop, u = 0.0 },
+    { off = side*(o0 + PROFILE.flatGrassW*0.5),             dz = -PROFILE.shoulderDrop, u = 0.5 },
+    { off = side*(o0 + PROFILE.flatGrassW),                 dz = -PROFILE.shoulderDrop, u = 1.0 },
+    { off = side*(o0 + PROFILE.flatGrassW + 25),            dz = -PROFILE.shoulderDrop - 8, u = 1.5 },
   }
   return buildRibbon(samples, offs, material)
 end
@@ -488,7 +512,8 @@ local function meshForTrees(samples, side, density, idx)
   local lodDist = SETTINGS.lodDistance or 120
 
   local function groundDropFor(off)
-    return -PROFILE.shoulderDrop - PROFILE.slopeDrop*math.min(1, (math.abs(off)-treeline)/PROFILE.slopeW)
+    -- земля плоская: после бордюра высота постоянная
+    return -PROFILE.shoulderDrop
   end
 
   local s = samples[1].s
