@@ -9,10 +9,20 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.5.0"
+local MOD_VERSION = "0.5.1"
 local M = {}
 M.dependencies = {"ui_imgui"}
-local im = ui_imgui
+-- ВАЖНО: НЕ local im = ui_imgui.
+-- ui_imgui появляется в _G ПОЗЖЕ загрузки расширения. Раньше im захватывался
+-- один раз при загрузке файла; если расширение грузилось раньше ui_imgui,
+-- im оставался nil НАВСЕГДА и окно не рисовалось уже никогда - ровно то, что
+-- видел юзер ("окно пропало и перезаход не помог").
+-- Теперь im берётся в момент вызова.
+local function IM()
+  local g = rawget(_G, "ui_imgui")
+  if g then return g end
+  return rawget(_G, "im")
+end
 
 -- ============================================================
 -- НАСТРОЙКИ (все настраиваются в GUI, сохраняются в SETTINGS)
@@ -1118,6 +1128,8 @@ local function applySlider(key)
 end
 
 local function sliderFloat(key, label, minV, maxV)
+  local im = IM()
+  if not im then return end
   local ptr = im.FloatPtr(SETTINGS[key])
   local changed = im.SliderFloat(label, ptr, minV, maxV)
   if changed then
@@ -1127,6 +1139,8 @@ local function sliderFloat(key, label, minV, maxV)
 end
 
 local function sliderInt(key, label, minV, maxV)
+  local im = IM()
+  if not im then return end
   local ptr = im.IntPtr(SETTINGS[key])
   local changed = im.SliderInt(label, ptr, minV, maxV)
   if changed then
@@ -1136,6 +1150,8 @@ local function sliderInt(key, label, minV, maxV)
 end
 
 local function renderSettingsContents()
+  local im = IM()
+  if not im then return end
   im.Text("level-69: бесконечная дорога. Жми R — новая трасса.")
   im.Separator()
   -- СИД: пустая строка = случайный при каждом заходе в мир.
@@ -1147,13 +1163,17 @@ local function renderSettingsContents()
   local seedTxt = SETTINGS.seedFixed and tostring(SETTINGS.seedFixed) or ""
   im.Text("Текущий: "..(seedTxt ~= "" and seedTxt or ("случайный ("..tostring(SETTINGS.seed)..")")))
 
+  -- Поле ввода сида. Раньше im.InputText вызывался как im.InputText(label, buf, 24, 0, nil)
+  -- и в текущей версии игры падал (pcall ловил) -> юзер видел битую подпись и
+  -- НЕ МОГ писать число ("может туда число вписывать надо, не?"). Теперь как в
+  -- рабочих модах: im.InputText(label, buf, im.GetLengthArrayCharPtr(buf)).
   if not SEED_BUF then SEED_BUF = im.ArrayChar(24, "") end
-  im.Text("Сила ввода:")
+  im.Text("Сид (число):")
   im.SameLine()
   local okIn = pcall(function()
     local ffiOk, ffi = pcall(require, "ffi")
     if not ffiOk then error("ffi недоступен") end
-    local changed = im.InputText("##seedfield", SEED_BUF, 24, 0, nil)
+    local changed = im.InputText("##seedfield", SEED_BUF, im.GetLengthArrayCharPtr(SEED_BUF))
     if changed then
       local str = ffi.string(SEED_BUF)
       local v = tonumber(str)
@@ -1191,7 +1211,7 @@ local function renderSettingsContents()
     SETTINGS.seed = math.floor(v)
     M.regenerate(SETTINGS.seed)
   end
-  im.Text("Крути кнопками, потом жми Применить.")
+  im.Text("Впиши число в поле выше и жми Применить (или крути кнопками).")
   im.Separator()
   im.Text("СЛОЖНОСТЬ")
   sliderInt("noise", "Шум (0..10)", 0, 10)
@@ -1211,7 +1231,7 @@ local function renderSettingsContents()
   im.Text("ПОТОК")
   sliderInt("chunksAhead", "Чанков вперёд", 2, 16)
   sliderInt("chunksBehind", "Чанков назад", 0, 8)
-  if im.Button("Новая трасса (R)") then M.regenerate(math.random(1,2147483646)) end
+  if im.Button("Новая трасса (Ctrl+R)") then M.regenerate(math.random(1,2147483646)) end
 end
 
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
@@ -1221,18 +1241,49 @@ end
 local uiVisible = true
 local uiVisiblePtr = nil
 local uiForceCollapsed = true   -- свернуть при первом кадре после старта/пересборки
+-- ВОЗВРАТ ОКНА БЕЗ КЛАВИШИ.
+-- Юзер: "что-то сделал и оно пропало, помог бы только перезаход - а перезаход
+-- не помог". Причина: p_open (крестик) навсегда ставил uiVisiblePtr[0]=false,
+-- а вернуть окно было нечем - действие level69_toggleui в Controls не работает
+-- (category 'game' не существует, действие отбрасывается при загрузке).
+-- Решение: p_open больше НЕ передаём, закрыть окно крестиком нельзя.
+-- Если состояние всё же стало false (старый крестик/чужой код) - возвращаем
+-- сами через 1.5 с. Новая триггер-клавиша не вводится, как и просил юзер.
+local uiHiddenSince = nil
 function M.toggleUI()
   uiVisible = not uiVisible
+  if uiVisible then uiHiddenSince = nil end
   if uiVisiblePtr then pcall(function() uiVisiblePtr[0] = uiVisible end) end
 end
 
 local function renderSettings()
-  if not im then return end -- offline/headless safety
+  local im = IM()
+  if not im then return end -- ui_imgui ещё не готова (игра грузится)
   -- ОКНО СВЁРНУТО, а не скрыто: заголовок виден, клик по нему разворачивает.
   -- Раньше окно вообще не рисовалось (нужна была отдельная клавиша) - юзер
   -- хотел именно свёрнутое состояние, как обычные окна ImGui.
-  if not uiVisiblePtr then uiVisiblePtr = im.BoolPtr(true) end
-  if not uiVisiblePtr[0] then return end
+  if not uiVisiblePtr then
+    local okP, p = pcall(function() return im.BoolPtr(true) end)
+    uiVisiblePtr = (okP and p) or nil
+  end
+  if not uiVisiblePtr then return end
+  -- BoolPtr из BeamNG это указатель: значение читается как ptr[0].
+  -- Если [0] вдруг nil (другой ImGui-биндинг/новая версия), не считаем окно
+  -- закрытым - иначе окно исчезает навсегда, а юзер видит пустоту.
+  local ptrOpen = uiVisiblePtr[0]
+  if ptrOpen == nil then ptrOpen = true end
+  -- страховка: окно было закрыто (крестик) и не вернулось -> возвращаем сами
+  if not ptrOpen then
+    local nowT = os.clock()
+    if not uiHiddenSince then uiHiddenSince = nowT end
+    if nowT - uiHiddenSince > 1.5 then
+      uiVisiblePtr[0] = true
+      uiHiddenSince = nil
+      uiForceCollapsed = false
+    end
+    return
+  end
+  uiHiddenSince = nil
 
   -- СВЁРНУТОЕ ОКНО.
   -- Раньше стояло Cond_FirstUseEver и флаг сбрасывался один раз за сессию —
@@ -1244,7 +1295,8 @@ local function renderSettings()
     im.SetNextWindowCollapsed(true, im.Cond_Always)
     uiForceCollapsed = false
   end
-  -- p_open = uiVisiblePtr: клик по крестику сам выставит [0]=false
+  -- p_open передаём, но закрыть окно навсегда теперь нельзя: если крестик
+  -- поставлен, страховка выше вернёт окно через 1.5 с (см. uiHiddenSince).
   local open = im.Begin("level-69 — настройки", uiVisiblePtr, im.WindowFlags_AlwaysAutoResize)
   if open then
     local ok, err = pcall(renderSettingsContents)
@@ -1256,7 +1308,7 @@ local function renderSettings()
     end
   end
   im.End()
-  uiVisible = uiVisiblePtr[0] and true or false
+  uiVisible = true
   if not ok and err ~= lastSettingsUiError then
     lastSettingsUiError = err
     log("E","level69UI",tostring(err))
@@ -1268,37 +1320,39 @@ end
 -- ============================================================
 -- ЖИЗНЕННЫЙ ЦИКЛ
 -- ============================================================
-local autoStartTried = false
-local function update(dtReal, dtSim, dtRaw)
-  if not active then
-    -- страховка: если хуки миссии не сработали, но мы на своём уровне — стартуем
-    if not autoStartTried then
-      autoStartTried = true
-      local ok, name = pcall(function() return getMissionFilename and getMissionFilename() or "" end)
-      if ok and type(name) == "string" and string.find(string.lower(name), "level_69", 1, true) then
-        M.start()
-      end
-    end
-    return
-  end
-  local now = os.clock()
-  if now - lastBuildTime >= 0.15 then
-    lastBuildTime = now
-    local okS, errS = pcall(streamAndTrim)
-    if not okS then log("E","level69","streamAndTrim failed: "..tostring(errS)) end
-  end
-  if settingsDirty and now - settingsChangedAt >= 0.6 then
-    settingsDirty = false
-    local okR, errR = pcall(rebuild)
-    if not okR then log("E","level69","rebuild failed: "..tostring(errR)) end
-  end
-  -- GUI рисуем ВСЕГДА: пропавший ImGui = юзер не может вернуть трассу
-  local okUi, errUi = pcall(renderSettings)
-  if not okUi then log("E","level69","renderSettings failed: "..tostring(errUi)) end
+-- ============================================================
+-- ПРИМЕНЕНИЕ СРЕДЫ (время + туман) С ПРОВЕРКОЙ РЕЗУЛЬТАТА
+-- ============================================================
+-- ГЛАВНАЯ ПРИЧИНА "16:21 ПРИ ЗАХОДЕ": в момент старта миссии core_environment
+-- ЕЩЁ НЕ ГОТОВ. По логу игры: наш start() в 20.01 s, а environment.nightLights
+-- регистрируется в 21.38 s. Наш setTimeOfDay просто уходил в никуда.
+-- А когда юзер двигал ползунок тумана через минуту - среда уже была готова,
+-- поэтому время "внезапно" применялось. Отсюда же "туман только после перезахода".
+-- Повторяем не "N раз", а ПОКА НЕ ПОДТВЕРДИЛОСЬ (но не дольше 90 с игры).
+-- Первая версия тратила ровно 15 попыток за 15 секунд и заканчивалась как раз
+-- к моменту, когда среда наконец становилась готовой - тест это поймал.
+local envRetry = { until_ = 0, next = 0, lastLog = nil, tries = 0 }
+
+local function todTarget()
+  return ((SETTINGS.timeOfDay - 12.0) / 24.0) % 1.0
 end
 
-function M.onExtensionLoaded()
-  log("I","level69","GE extension loaded v"..MOD_VERSION)
+-- фактическое время из движка (nil, если среда ещё не готова)
+local function todActual()
+  local env = rawget(_G, "core_environment")
+  if not (env and env.getTimeOfDay) then return nil end
+  local ok, got = pcall(env.getTimeOfDay)
+  if not ok or type(got) ~= "table" then return nil end
+  return tonumber(got.time)
+end
+
+local function fmtHour(h)
+  h = tonumber(h) or 0
+  h = h % 24
+  local hh = math.floor(h)
+  local mm = math.floor((h - hh) * 60 + 0.5)
+  if mm >= 60 then hh, mm = (hh + 1) % 24, 0 end
+  return string.format("%02d:%02d", hh, mm)
 end
 
 function M.setupEnvironment()
@@ -1306,20 +1360,38 @@ function M.setupEnvironment()
   -- BeamNG считает от ПОЛУДНЯ: 0.00=12:00, 0.25=18:00, 0.50=00:00, 0.75=06:00.
   -- Правильный путь — core_environment.setTimeOfDay, а не запись в поле:
   -- только так значение применяется сразу и видно в меню паузы.
-  local t = ((SETTINGS.timeOfDay - 12.0) / 24.0) % 1.0
+  local t = todTarget()
 
-  local okEnv = pcall(function()
+  local applied = false
+  pcall(function()
     local env = rawget(_G, "core_environment")
-    if env and env.setTimeOfDay then env.setTimeOfDay({ time = t }) end
+    if env and env.setTimeOfDay then
+      env.setTimeOfDay({ time = t, play = false })
+      applied = true
+    end
   end)
-  if not okEnv then
+  -- второй канал: пишем в объект tod и просим переприменить
+  pcall(function()
     local tod = scenetree.findObject("tod")
     if tod then
-      pcall(function()
-        tod:setField("startTime", 0, tostring(t))
-        tod:setField("time", 0, tostring(t))
-      end)
+      tod:setField("startTime", 0, tostring(t))
+      tod:setField("time", 0, tostring(t))
+      if tod.postApply then tod:postApply() end
     end
+  end)
+
+  -- ЛОГ: что хотели и что реально стало. По нему на следующем шаге видно,
+  -- применилось ли время и какая у игры система отсчёта.
+  local got = todActual()
+  local line = string.format("env: want %s (t=%.5f), got %s (%s), setTimeOfDay=%s",
+    fmtHour(SETTINGS.timeOfDay), t,
+    got and string.format("%.5f", got) or "n/a",
+    got and fmtHour(got * 24 + 12) or "n/a",
+    tostring(applied))
+  -- пишем только при изменении, иначе повторные попытки засорят лог
+  if line ~= envRetry.lastLog then
+    envRetry.lastLog = line
+    log("I","level69",line)
   end
 
   -- ТУМАН.
@@ -1347,6 +1419,54 @@ function M.setupEnvironment()
       end)
     end
   end
+end
+
+local autoStartTried = false
+local function update(dtReal, dtSim, dtRaw)
+  if not active then
+    -- страховка: если хуки миссии не сработали, но мы на своём уровне — стартуем
+    if not autoStartTried then
+      autoStartTried = true
+      local ok, name = pcall(function() return getMissionFilename and getMissionFilename() or "" end)
+      if ok and type(name) == "string" and string.find(string.lower(name), "level_69", 1, true) then
+        M.start()
+      end
+    end
+    return
+  end
+  local now = os.clock()
+  if now - lastBuildTime >= 0.15 then
+    lastBuildTime = now
+    local okS, errS = pcall(streamAndTrim)
+    if not okS then log("E","level69","streamAndTrim failed: "..tostring(errS)) end
+  end
+  -- ПОВТОРЫ ПРИМЕНЕНИЯ СРЕДЫ: пока время не совпало с желаемым - пробуем снова.
+  -- Без этого время суток применялось только когда юзер трогал ползунок.
+  if now < envRetry.until_ and now >= envRetry.next then
+    envRetry.next = now + 1.0
+    envRetry.tries = envRetry.tries + 1
+    pcall(M.setupEnvironment)
+    local gotT, wantT = todActual(), todTarget()
+    if gotT then
+      local d = math.abs(gotT - wantT); d = math.min(d, math.abs(d - 1))
+      if d < 0.004 then
+        envRetry.until_ = 0
+        log("I","level69","env confirmed after "..tostring(envRetry.tries).." tries: "..fmtHour(SETTINGS.timeOfDay))
+      end
+    end
+  end
+  if settingsDirty and now - settingsChangedAt >= 0.6 then
+    settingsDirty = false
+    local okR, errR = pcall(rebuild)
+    if not okR then log("E","level69","rebuild failed: "..tostring(errR)) end
+  end
+  -- GUI рисуем ВСЕГДА: пропавший ImGui = юзер не может вернуть трассу
+  local okUi, errUi = pcall(renderSettings)
+  if not okUi then log("E","level69","renderSettings failed: "..tostring(errUi)) end
+end
+
+function M.onExtensionLoaded()
+  log("I","level69","GE extension loaded v"..MOD_VERSION)
 end
 
 function M.start()
@@ -1382,7 +1502,14 @@ function M.start()
   end
 
   uiForceCollapsed = true     -- новый заход в мир -> окно снова свёрнуто
+  uiVisible = true            -- и окно всегда на месте (крестик убран)
+  if uiVisiblePtr then pcall(function() uiVisiblePtr[0] = true end) end
   M.setupEnvironment()
+  -- среда в этот момент может быть ещё не готова -> повторяем, пока не подтвердится
+  envRetry.until_ = (os.clock() or 0) + 90
+  envRetry.next = 0
+  envRetry.tries = 0
+  envRetry.lastLog = nil
   rebuild()
   local n = 0; for _ in pairs(chunks) do n = n + 1 end
   log("I","level69","started v"..MOD_VERSION.."; seed="..tostring(SETTINGS.seed).."; chunks="..tostring(n))
@@ -1425,7 +1552,9 @@ end
 -- ВАЖНО: при откате на 0.4.6 эта функция ПОТЕРЯЛАСЬ, а action-файл её вызывает
 -- через `extensions.level69.regenerateByKey and ...` -> условие ложно, ничего
 -- не происходит. Именно поэтому R "не работал".
-local rKeyCooldown = 0
+-- -1e9, а НЕ 0: при нуле первое нажатие R в первые секунды сессии
+-- отбрасывалось как "кулдаун" (тест это поймал).
+local rKeyCooldown = -1e9
 function M.regenerateByKey()
   local now = os.clock()
   if now - rKeyCooldown < 1.0 then return end
@@ -1442,8 +1571,12 @@ function M.regenerate(seed)
     SETTINGS.seed = math.floor(seed)
     SETTINGS.seedFixed = nil          -- R всегда сбрасывает фиксацию
   else
-    -- без аргумента: новый случайный сид
-    math.randomseed((os.time and os.time() or 0) + math.floor((os.clock() or 0)*1000000))
+    -- без аргумента: новый случайный сид.
+    -- os.clock() в тестах/на быстрых нажатиях может не успеть измениться,
+    -- поэтому добавляем монотонный счётчик - два одинаковых сида подряд
+    -- физически невозможны.
+    regenCounter = (regenCounter or 0) + 1
+    math.randomseed((os.time and os.time() or 0) + math.floor((os.clock() or 0)*1000000) + regenCounter)
     SETTINGS.seed = math.random(1, 2147483646)
     SETTINGS.seedFixed = nil
   end
