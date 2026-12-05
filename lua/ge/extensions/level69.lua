@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.8"
+local MOD_VERSION = "0.4.9"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -48,7 +48,7 @@ local CFG = {
   lodDistance = 120,       -- дальше этого — билборды вместо 3D-мешей
   treeWall = true,         -- стена леса за деревьями
   fogVisibility = 500.0,   -- дальность тумана (м)
-  timeOfDay = 18.35,      -- 18:21 (юзер просил именно это)
+  timeOfDay = 18.35,      -- ЧАС СУТОК как люди его понимают: 18.35 = 18:21
 
   -- защита
   minTurnRadius = 40.0,    -- минимальный радиус поворота (м), физически проходимый
@@ -748,13 +748,56 @@ end
 -- ============================================================
 -- ЧАНКИ
 -- ============================================================
+-- РЕЕСТР ВСЕХ СОЗДАННЫХ ОБЪЕКТОВ.
+-- Раньше rebuild()/stop() удаляли только c.object (дорогу), а c.visObject
+-- (деревья + стена леса) НЕ УДАЛЯЛСЯ НИКОГДА -> после R на карте оставался
+-- старый лес (мусор на скринах юзера). Теперь каждый объект попадает в реестр
+-- и сносится гарантированно.
+local ALL_OBJECTS = {}
+
+local function destroyObject(obj)
+  if not obj then return end
+  pcall(function() obj:delete() end)          -- эталон BeamNG.Earth
+  for i = #ALL_OBJECTS, 1, -1 do
+    if ALL_OBJECTS[i] == obj then table.remove(ALL_OBJECTS, i) end
+  end
+end
+
 local function spawnObject(name)
   local obj = createObject("ProceduralMesh")
   obj:setPosition(vec3(0,0,0))
   obj.canSave = false
   obj:registerObject(name)
   scenetree.MissionGroup:add(obj.obj)
+  ALL_OBJECTS[#ALL_OBJECTS+1] = obj
   return obj
+end
+
+-- Аварийная зачистка: снести всё, что осталось в MissionGroup под нашими именами.
+-- Спасает, если объект потерялся (ошибка посреди buildChunk).
+local function purgeSceneTree()
+  if not (scenetree and scenetree.MissionGroup) then return 0 end
+  local victims = {}
+  pcall(function()
+    for _, o in ipairs(scenetree.MissionGroup:getObjectArray()) do
+      local nm = nil
+      pcall(function() nm = o:getName() end)
+      if nm and string.sub(tostring(nm), 1, 8) == "level69_" then
+        victims[#victims+1] = o
+      end
+    end
+  end)
+  for _, o in ipairs(victims) do pcall(function() o:delete() end) end
+  return #victims
+end
+
+-- Полная очистка сцены от всего нашего
+local function clearAllObjects()
+  for i = #ALL_OBJECTS, 1, -1 do
+    destroyObject(ALL_OBJECTS[i])
+  end
+  ALL_OBJECTS = {}
+  purgeSceneTree()
 end
 
 
@@ -795,11 +838,16 @@ local function buildChunk(index, s0, s1)
   -- ВИЗУАЛ БЕЗ КОЛЛИЗИИ: деревья и стена — отдельный объект.
   -- Причина: двусторонние плоскости в одном коллизионном меше с дорогой
   -- превращались в "чёрную дыру" — машину засасывало в дерево.
-  local vismeshes = {}
+  -- СТЕНА ЛЕСА — ОТДЕЛЬНЫЙ ОБЪЕКТ С КОЛЛИЗИЕЙ.
+  -- Юзер: "стена по краю карты ДОЛЖНА быть с коллизией, иначе игрок выпадет
+  -- из мира". Поэтому стена НЕ попадает в collisionFree и остаётся твёрдой:
+  -- деревья проезжаются насквозь, а невидимая стена за ними держит.
+  local wallmeshes = {}
   if SETTINGS.treeWall ~= false then
-    vismeshes[#vismeshes+1] = meshForTreeWall(samples, -1)
-    vismeshes[#vismeshes+1] = meshForTreeWall(samples,  1)
+    wallmeshes[#wallmeshes+1] = meshForTreeWall(samples, -1)
+    wallmeshes[#wallmeshes+1] = meshForTreeWall(samples,  1)
   end
+  local vismeshes = {}
   if SETTINGS.treeDensity > 0 then
     vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
     vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
@@ -807,12 +855,20 @@ local function buildChunk(index, s0, s1)
   -- очистим nil
   local vm = {}
   for _,x in ipairs(vismeshes) do if x then vm[#vm+1]=x end end
+  -- стена леса: ТВЁРДАЯ (не помечаем collisionFree)
+  local wm = {}
+  for _,x in ipairs(wallmeshes) do if x then wm[#wm+1]=x end end
+  if #wm > 0 then
+    local wo = spawnObject("level69_wall_"..tostring(index))
+    wo:createMesh({ wm })
+    chunks[index].wallObject = wo
+  end
+
   if #vm > 0 then
     local vo = spawnObject("level69_vis_"..tostring(index))
     vo:createMesh({ vm })
-    -- ДЕРЕВЬЯ И СТЕНА — НЕ ТАКТИЛЬНЫ (см. reloadCollisionNoTrees ниже).
-    -- ProceduralMesh не имеет поля collisionType, поэтому единственный путь —
-    -- спрятать объект на время пересборки физики и сразу показать обратно.
+    -- ДЕРЕВЬЯ — НЕ ТАКТИЛЬНЫ: прячутся на время reloadCollision (см. ниже),
+    -- поэтому в физику не попадают. Машина проезжает сквозь них.
     vo.collisionFree = true
     chunks[index].visObject = vo
   end
@@ -822,8 +878,9 @@ end
 local function deleteChunk(index)
   local c = chunks[index]
   if not c then return end
-  if c.object then c.object:delete() end
-  if c.visObject then c.visObject:delete() end
+  destroyObject(c.object)
+  destroyObject(c.visObject)
+  destroyObject(c.wallObject)
   chunks[index] = nil
   collisionDirty = true
 end
@@ -929,8 +986,26 @@ end
 local function streamAndTrim()
   local s = playerS()
 
-  local wantLo = s - SETTINGS.streamBehindMeters
-  local wantHi = s + SETTINGS.streamAheadMeters
+  -- СЛАЙДЕРЫ "ЧАНКОВ ВПЕРЁД/НАЗАД" РАНЬШЕ БЫЛИ МЁРТВЫМИ:
+  -- стриминг считал метры (streamAheadMeters=1600 / streamBehindMeters=500),
+  -- а значения из GUI (8 / 2) нигде не читались. Из-за этого вперёд держалось
+  -- ~6 чанков (1600/250), а назад — 2 (500/250), и юзер видел густой лес
+  -- ПОЗАДИ (он не обрезался) и пустоту впереди.
+  -- Теперь считаем от ЧИСЛА ЧАНКОВ, как и обещает слайдер.
+  -- Окно считаем по РЕАЛЬНЫМ границам чанков, а не по средней длине:
+  -- при коротких чанках (50 м) "8 * 250" давало 2000 м = 40 лишних чанков,
+  -- а назад получалось почти ничего. Юзер видел обратное: сзади в 3 раза
+  -- больше чанков, чем спереди.
+  local aheadChunks  = math.max(2, SETTINGS.chunksAhead  or 8)
+  local behindChunks = math.max(0, SETTINGS.chunksBehind or 2)
+
+  -- граница вперёд: конец aheadChunks-го чанка от текущего
+  local ci = chunkIndexAt(s)
+  local _, hiB = chunkRange(ci + aheadChunks - 1)
+  local loB, _ = chunkRange(ci - behindChunks)
+  local wantHi = math.max(hiB, s + 200)
+  local wantLo = math.min(loB, s - 100)
+  local avgChunk = SETTINGS.baseChunkLength or 250
 
   -- строим ДО 3 недостающих чанков за тик (короткие чанки = дорога не успевала)
   local built = 0
@@ -954,10 +1029,10 @@ local function streamAndTrim()
   end
   if built > 0 then reloadCollisionNoTrees() end
 
-  -- удаляем только то, что осталось далеко позади/впереди и не является базой
+  -- Удаляем всё, что вышло за окно. Запас +1 чанк, чтобы на стыке не мигало.
   for i, c in pairs(chunks) do
     local s0, s1 = chunkRange(i)
-    if s1 < wantLo - SETTINGS.baseChunkLength*2 or s0 > wantHi + SETTINGS.baseChunkLength*2 then
+    if s1 < wantLo - avgChunk or s0 > wantHi + avgChunk then
       deleteChunk(i)
     end
   end
@@ -967,7 +1042,10 @@ end
 -- СТАРТ
 -- ============================================================
 local function rebuild()
-  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
+  -- СНОСИМ ВСЁ: и дорогу, и лес/стену, и всё, что потерялось в сцене.
+  -- Именно из-за того, что раньше удалялся только c.object, после R
+  -- на карте оставался старый лес (мусор на скринах).
+  clearAllObjects()
   chunks = {}
   pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
   fwdBounds = {0}; bwdBounds = {0}
@@ -1006,12 +1084,33 @@ end
 -- ============================================================
 -- GUI
 -- ============================================================
+-- КАКИЕ НАСТРОЙКИ ТРЕБУЮТ ПЕРЕСОЗДАНИЯ ТРАССЫ, а какие применяются на лету.
+-- Раньше ЛЮБОЙ слайдер (включая "Время суток" и "Туман") ставил settingsDirty,
+-- и update() делал полный rebuild() - дорога пересоздавалась, а среда
+-- (туман/время) НЕ ПРИМЕНЯЛАСЬ. Отсюда "всё в разделе МИР не работает".
+local NEEDS_REBUILD = {
+  noise = true, insanity = true, hillHeight = true, hillFrequency = true,
+  chunksAhead = true, chunksBehind = true, treeDensity = true,
+}
+local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
+local LIVE_TREES = { lodDistance = true }
+
+local function applySlider(key)
+  if NEEDS_REBUILD[key] then
+    settingsDirty = true; settingsChangedAt = os.clock()
+  elseif LIVE_ENV[key] then
+    pcall(M.setupEnvironment)     -- туман и время суток применяем СРАЗУ
+  elseif LIVE_TREES[key] then
+    -- LOD: применится к новым чанкам, дорогу не трогаем
+  end
+end
+
 local function sliderFloat(key, label, minV, maxV)
   local ptr = im.FloatPtr(SETTINGS[key])
   local changed = im.SliderFloat(label, ptr, minV, maxV)
   if changed then
     SETTINGS[key] = clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)
-    settingsDirty = true; settingsChangedAt = os.clock()
+    applySlider(key)
   end
 end
 
@@ -1020,7 +1119,7 @@ local function sliderInt(key, label, minV, maxV)
   local changed = im.SliderInt(label, ptr, minV, maxV)
   if changed then
     SETTINGS[key] = math.floor(clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)+0.5)
-    settingsDirty = true; settingsChangedAt = os.clock()
+    applySlider(key)
   end
 end
 
@@ -1085,9 +1184,10 @@ end
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
 -- (ui_apps) или клавишей, объявленной в actions/level69_toggleui.json.
 -- Раньше оно лезло поверх экрана при каждом заходе в мир.
--- okno: указатель на флаг видимости (ImGui ждёт BoolPtr, не boolean)
-local uiVisible = false
+-- окно видимо (true), но СВЁРНУТО при первом показе
+local uiVisible = true
 local uiVisiblePtr = nil
+local uiSetCollapsed = false
 function M.toggleUI()
   uiVisible = not uiVisible
   if uiVisiblePtr then pcall(function() uiVisiblePtr[0] = uiVisible end) end
@@ -1095,9 +1195,16 @@ end
 
 local function renderSettings()
   if not im then return end -- offline/headless safety
-  if not uiVisiblePtr then uiVisiblePtr = im.BoolPtr(uiVisible) end
-  if not uiVisiblePtr[0] then uiVisible = false; return end
+  -- ОКНО СВЁРНУТО, а не скрыто: заголовок виден, клик по нему разворачивает.
+  -- Раньше окно вообще не рисовалось (нужна была отдельная клавиша) - юзер
+  -- хотел именно свёрнутое состояние, как обычные окна ImGui.
+  if not uiVisiblePtr then uiVisiblePtr = im.BoolPtr(true) end
+  if not uiVisiblePtr[0] then return end
 
+  if not uiSetCollapsed then
+    uiSetCollapsed = true
+    im.SetNextWindowCollapsed(true, im.Cond_FirstUseEver)
+  end
   im.SetNextWindowSize(im.ImVec2(380, 520), im.Cond_FirstUseEver)
   -- p_open = uiVisiblePtr: клик по крестику сам выставит [0]=false
   local open = im.Begin("level-69 — настройки", uiVisiblePtr, im.WindowFlags_AlwaysAutoResize)
@@ -1160,8 +1267,14 @@ function M.setupEnvironment()
   -- время суток и туман — попытка через scenetree
   local tod = scenetree.findObject("tod")
   if tod then
-    tod.startTime = SETTINGS.timeOfDay/24
-    tod.time = SETTINGS.timeOfDay/24
+    -- ВАЖНО: BeamNG считает время от ПОЛУДНЯ, а не от полуночи!
+    --   0.00 = 12:00 (полдень), 0.25 = 18:00, 0.50 = 00:00, 0.75 = 06:00
+    -- Раньше здесь было timeOfDay/24 — наивная формула от полуночи, поэтому
+    -- ползунок "Время суток" и файл уровня давали НЕ то время, что задумано
+    -- (юзер видел 16:21 при "19:00" в конфиге).
+    local t = ((SETTINGS.timeOfDay - 12.0) / 24.0) % 1.0
+    tod.startTime = t
+    tod.time = t
   end
   local li = scenetree.findObject("theLevelInfo")
   if li then
@@ -1214,7 +1327,7 @@ end
 
 function M.stop()
   active = false
-  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
+  clearAllObjects()
   chunks = {}
   reloadCollisionNoTrees()
 end
