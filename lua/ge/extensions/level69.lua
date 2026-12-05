@@ -9,26 +9,10 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.5.0"
+local MOD_VERSION = "0.4.6.1"
 local M = {}
-M.dependencies = {"ui_imgui", "core_input"}
+M.dependencies = {"ui_imgui"}
 local im = ui_imgui
-
--- Клава: действие объявлено JSON-файлом
--- lua/ge/extensions/core/input/actions/level69.json -> "level69_new_route".
--- Оно появится в Настройки > Управление > Игра, где юзер сам назначит клавишу.
--- (Раньше R вообще не была привязана: в игре R = штатный ресет машины,
---  поэтому "нажал R — ничего не произошло".)
--- Действие вызывает M.regenerateByKey() через onDown.
-local rKeyCooldown = 0
-
-function M.regenerateByKey()
-  -- защита от двойного срабатывания при зажатой клавише
-  local now = os.clock()
-  if now - rKeyCooldown < 1.0 then return end
-  rKeyCooldown = now
-  M.regenerate(math.random(1, 2147483646))
-end
 
 -- ============================================================
 -- НАСТРОЙКИ (все настраиваются в GUI, сохраняются в SETTINGS)
@@ -87,7 +71,6 @@ local cursorF = nil          -- состояние "вперёд"
 local cursorB = nil          -- состояние "назад"
 local lastBuildTime = 0
 local collisionDirty = false
-local ALL_OBJECTS = {}   -- все созданные ProceduralMesh (для полной зачистки)
 local settingsDirty = false
 local settingsChangedAt = 0
 local lastSettingsUiError = nil
@@ -335,18 +318,8 @@ local function ensurePathBack(upTo)
     local tt = pickTurnType(k, chunkLen, -1)
     advanceCursor(cursorB, 1.0, -1, k, chunkLen, sPos - sNew, tt)
     pathMin = sNew
-    -- КУРС В ТОЧКАХ ЗАДНЕГО ПУТИ РАНЬШЕ БЫЛ ПЕРЕВЁРНУТ.
-    -- cursorB.heading — направление ДВИЖЕНИЯ курсора (назад, т.е. ~pi).
-    -- А pathH должен хранить тангент кривой в направлении +s — он
-    -- противоположный (heading + pi). Из-за этого вокруг спавна рамка
-    -- сечения разворачивалась на 180 градусов, и лента газона/стены уходила
-    -- гигантским клином (баг со скринов юзера).
-    -- zigzag сглаживания на границе — знак тангента от этого не меняется.
-    -- Также: grade инвертируется, т.к. при движении в -s высота меняется
-    -- в обратную сторону.
-    local tangent = cursorB.heading + math.pi
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
-      cursorB.x, cursorB.y, cursorB.z, tangent, -cursorB.grade
+      cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
   end
 end
 
@@ -471,27 +444,13 @@ local function buildRibbon(samples, offsets, material, uMode, samplesFull)
   for i, p in ipairs(samples) do
     local right, up = frame(frameIdx[i] or i)
     local pts = {}
-    local okRow = true
     for j, o in ipairs(offsets) do
-      local q = offsetPoint(p, right, up, o.off, o.dz)
-      -- вырожденная точка (NaN/бесконечность) -> ряд не годится
-      if q.x ~= q.x or q.y ~= q.y or q.z ~= q.z
-         or math.abs(q.x) == math.huge or math.abs(q.y) == math.huge
-         or math.abs(q.z) == math.huge then
-        okRow = false
-      end
-      pts[j] = q
+      pts[j] = offsetPoint(p, right, up, o.off, o.dz)
     end
-    rows[i] = okRow and { pts = pts, n = up, s = p.s } or nil
+    rows[i] = { pts = pts, n = up, s = p.s }
   end
-  -- выбрасываем дырявые ряды, но не даём индексам разъехаться
-  local clean = {}
-  for i = 1, #samples do
-    clean[i] = rows[i]
-  end
-  for i = 1, #clean-1 do
-    if clean[i] and clean[i+1] then
-    local A, B = clean[i], clean[i+1]
+  for i = 1, #rows-1 do
+    local A, B = rows[i], rows[i+1]
     for j = 1, #offsets-1 do
       local i0, i1, i2, i3
       if uMode == "along" then
@@ -511,7 +470,6 @@ local function buildRibbon(samples, offsets, material, uMode, samplesFull)
       end
       triUp(mesh, i0, i2, i1)
       triUp(mesh, i0, i3, i2)
-    end
     end
   end
   return mesh
@@ -614,30 +572,6 @@ local PF_TREE = {
   },
 }
 
--- БИЛБОРД ДЕРЕВА для дальнего LOD.
--- ВАЖНО: раньше эта функция ВЫЗЫВАЛАСЬ в meshForTrees, но НЕ БЫЛА ОПРЕДЕЛЕНА.
--- Это была мина: любое дерево дальше lodDistance роняло построение чанка.
--- Две скрещённые плоскости с текстурой PF-дерева, 4 треугольника вместо 36.
-local function addTreeBillboard(mesh, base, yaw, hgt, wgt, upv)
-  local hw = wgt * 0.5
-  local cy, sy = math.cos(yaw), math.sin(yaw)
-  -- две перпендикулярные плоскости (крест) — не выглядит плоским с любого угла
-  local planes = { {cy, sy}, {-sy, cy} }
-  for _, d in ipairs(planes) do
-    local dx, dy = d[1]*hw, d[2]*hw
-    local a = addVertex(mesh, {x=base.x-dx, y=base.y-dy, z=base.z},     0.0, 1.0, upv)
-    local b = addVertex(mesh, {x=base.x+dx, y=base.y+dy, z=base.z},     1.0, 1.0, upv)
-    local c = addVertex(mesh, {x=base.x+dx, y=base.y+dy, z=base.z+hgt}, 1.0, 0.0, upv)
-    local e = addVertex(mesh, {x=base.x-dx, y=base.y-dy, z=base.z+hgt}, 0.0, 0.0, upv)
-    mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
-    mesh.faces[#mesh.faces+1] = {v=b,u=b,n=b}
-    mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
-    mesh.faces[#mesh.faces+1] = {v=a,u=a,n=a}
-    mesh.faces[#mesh.faces+1] = {v=c,u=c,n=c}
-    mesh.faces[#mesh.faces+1] = {v=e,u=e,n=e}
-  end
-end
-
 -- Одно дерево: base (мир), yaw, ВЫСОТА в метрах. Стойки всегда вертикальны —
 -- XY поворачиваем только вокруг Z, высоту масштабируем отдельно.
 local function addPFTree(mesh, base, yaw, hgt, upv)
@@ -676,6 +610,7 @@ local function meshForTrees(samples, side, density, idx)
   local spacerBase = lerp(6.0, 1.5, density/10)
   local target = lerp(0.15, 1.0, density/10)
   local lodDist = SETTINGS.lodDistance or 120
+  local camS = SETTINGS._camS
 
   local s = samples[1].s
   local sEnd = samples[#samples].s
@@ -704,14 +639,7 @@ local function meshForTrees(samples, side, density, idx)
       local base = offsetPoint(P, right, up, off, -PROFILE.shoulderDrop)
       local yaw = hash(idx*9.9+s)*6.2831
 
-      -- LOD по РЕАЛЬНОМУ расстоянию от машины (раньше camS всегда был nil,
-      -- и вся ветка билбордов была мертва). Если машины нет — всё PF-мешами.
-      local camDist = 0
-      local cx, cy = SETTINGS._camPosX, SETTINGS._camPosY
-      if cx then
-        local ddx, ddy = base.x - cx, base.y - cy
-        camDist = math.sqrt(ddx*ddx + ddy*ddy)
-      end
+      local camDist = camS and math.abs(s - camS) or 0
       if camDist < lodDist then
         addPFTree(mesh, base, yaw, hgt, up)
       else
@@ -732,36 +660,12 @@ end
 -- сэмпл следующего встают в ОДНУ точку, шва нет.
 local function pathAt(st)
   local s0 = math.floor(st); local s1 = s0 + 1
-
-  -- БАГ 1: если второй точки нет - раньше молча возвращалась ПЕРВАЯ, и
-  -- сэмпл «залипал» в чужой точке. На торце чанка это давало клин:
-  -- ряд вершин схлопывался в одну точку, треугольник растягивался в иглу
-  -- (юзер видел острый клин газона и висящую стену леса).
-  -- Теперь: нет данных -> честно говорим об этом вызывающему.
-  if pathX[s0] == nil then return nil end
   if pathX[s1] == nil then return pathX[s0], pathY[s0], pathZ[s0], pathH[s0], pathG[s0] end
-
   local t = st - s0
-  -- БАГ 2: углы (heading) нельзя интерполировать напрямую.
-  -- В заднем направлении курс стартует с pi, и на переходе 3.14 -> -3.13
-  -- прямая интерполяция проскакивает через НОЛЬ, поворачивая кадр сечения
-  -- на 180 градусов. Рамка сечения разворачивалась, и лента земли уходила
-  -- в сторону гигантским клином. Интерполируем по КРАТЧАЙШЕЙ дуге.
-  local h0, h1 = pathH[s0], pathH[s1]
-  local dh = h1 - h0
-  -- нормализуем разницу в (-pi, pi]: берём КРАТЧАЙШУЮ дугу.
-  -- Без этого переход через +-pi давал разворот рамки сечения на 180 град.
-  while dh >  math.pi do dh = dh - 2*math.pi end
-  while dh <= -math.pi do dh = dh + 2*math.pi end
-  local hh = h0 + dh * t
-  -- отдаём угол в нормальном диапазоне (-pi, pi]
-  while hh >  math.pi do hh = hh - 2*math.pi end
-  while hh <= -math.pi do hh = hh + 2*math.pi end
-
   return lerp(pathX[s0], pathX[s1], t),
          lerp(pathY[s0], pathY[s1], t),
          lerp(pathZ[s0], pathZ[s1], t),
-         hh,
+         lerp(pathH[s0], pathH[s1], t),
          lerp(pathG[s0], pathG[s1], t)
 end
 
@@ -774,26 +678,23 @@ local function samplePath(s0, s1)
   local step = SETTINGS.meshStep
   local nseg = math.max(1, math.ceil((s1 - s0) / step - 0.001))
   local ds = (s1 - s0) / nseg
-
-  -- ВАЖНО: если точки пути для какого-то s НЕТ (pathAt вернул nil), мы
-  -- ПРОПУСКАЕМ этот ряд, а не подставляем чужую точку. Раньше подстановка
-  -- схлопывала ряд вершин в одну точку -> треугольник-игла (клин газона
-  -- и рваный низ стены леса на скрине юзера).
-  local function push(st, phantom)
+  -- фантом перед началом
+  do
+    local st = clamp(s0 - ds, pathMin, pathMax)
     local x, y, z, h, gd = pathAt(st)
-    if not x then return false end
-    -- защита от мусора: координаты должны быть конечными числами
-    if x ~= x or y ~= y or z ~= z then return false end
-    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h or 0,
-                    grade = gd or 0, phantom = phantom or false }
-    return true
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, phantom = true }
   end
-
-  push(clamp(s0 - ds, pathMin, pathMax), true)
   for k = 0, nseg do
-    push(s0 + ds * k, false)
+    local st = s0 + ds * k
+    local x, y, z, h, gd = pathAt(st)
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd }
   end
-  push(clamp(s1 + ds, pathMin, pathMax), true)
+  -- фантом после конца
+  do
+    local st = clamp(s1 + ds, pathMin, pathMax)
+    local x, y, z, h, gd = pathAt(st)
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, phantom = true }
+  end
   return out
 end
 
@@ -817,20 +718,16 @@ local function meshForTreeWall(samples, side)
     tx, ty = tx/l, ty/l
     local rx, ry = ty, -tx
     local off = side*wallOff
-    -- стена висела в воздухе рваными кусками из-за вырожденных рядов
-    if rx ~= rx or ry ~= ry or p.x ~= p.x or p.z ~= p.z then rows[i] = nil else
     rows[i] = {
       bx = p.x + rx*off, by = p.y + ry*off,
       bz = p.z - PROFILE.shoulderDrop - 3.0,
       s = p.s,
       nx = -side*rx, ny = -side*ry,
     }
-    end
   end
 
-  for i = 1, #samples-1 do
+  for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
-    if A and B then
     local n = {x=A.nx, y=A.ny, z=0}
     local uA, uB = A.s/tileLen, B.s/tileLen
     local a0 = addVertex(mesh, {x=A.bx,y=A.by,z=A.bz},           uA, 1.00, n)
@@ -839,7 +736,6 @@ local function meshForTreeWall(samples, side)
     local b0 = addVertex(mesh, {x=B.bx,y=B.by,z=B.bz},           uB, 1.00, n)
     tri(mesh, a0, b1, a1)
     tri(mesh, a0, b0, b1)
-    end
   end
   if #mesh.verts == 0 then return nil end
   return mesh
@@ -848,52 +744,13 @@ end
 -- ============================================================
 -- ЧАНКИ
 -- ============================================================
--- Поколение: при каждом R имена получают новый суффикс.
--- Без этого второй R регистрировал те же имена (level69_chunk_0) -> движок
--- либо отказывал в регистрации, либо оставлял старый объект жить в дереве,
--- и на карте копился мусор (баг юзера: "R наплодила кучу мусора").
-local GENERATION = 0
-
 local function spawnObject(name)
   local obj = createObject("ProceduralMesh")
   obj:setPosition(vec3(0,0,0))
   obj.canSave = false
-  local uname = "level69_g"..tostring(GENERATION).."_"..name
-  obj:registerObject(uname)
-  pcall(function() scenetree.MissionGroup:add(obj.obj) end)
-  ALL_OBJECTS[#ALL_OBJECTS+1] = obj
+  obj:registerObject(name)
+  scenetree.MissionGroup:add(obj.obj)
   return obj
-end
-
--- Удалить объект.
--- ВАЖНО: только ОДИН вызов delete(). Раньше было obj:delete() + obj.obj:delete() -
--- второй бил по уже освобождённому SceneObject, а движок может отдать этот
--- адрес новому объекту -> удалялся ЧУЖОЙ только что созданный чанк
--- (дорога пропадала кусками). Один delete() - как в рабочем BeamNG.Earth.
-local function destroyObject(obj)
-  if not obj then return end
-  if obj.__deleted then return end
-  obj.__deleted = true
-  pcall(function() obj:delete() end)
-end
-
--- Аварийная зачистка: перебрать дерево миссии и снести ВСЁ с префиксом level69_.
--- Спасает, если объект потерялся (Lua-ошибка посреди buildChunk) и его ссылка
--- не попала ни в chunks, ни в ALL_OBJECTS.
-local function purgeSceneTree()
-  if not scenetree or not scenetree.MissionGroup then return 0 end
-  local victims = {}
-  local ok = pcall(function()
-    for _, o in ipairs(scenetree.MissionGroup:getObjectArray()) do
-      local nm = nil
-      pcall(function() nm = o:getName() end)
-      if nm and string.sub(tostring(nm), 1, 8) == "level69_" then
-        victims[#victims+1] = o
-      end
-    end
-  end)
-  for _, o in ipairs(victims) do pcall(function() o:delete() end) end
-  return #victims
 end
 
 
@@ -918,11 +775,7 @@ local function buildChunk(index, s0, s1)
   end
   if #samples < 2 then return end
 
-  -- АТОМАРНО. Раньше объект спавнился ДО построения мешей: если построение
-  -- падало (например addTreeBillboard = nil), объект оставался в сцене
-  -- навсегда ("зомби": белый wireframe и фиолетовые клетки на скрине юзера),
-  -- а chunks[index] не выставлялся -> стриминг пытался строить снова и снова
-  -- и плодил копии. Теперь сначала считаем ВСЕ меши, потом создаём объекты.
+  local obj = spawnObject("level69_chunk_"..tostring(index))
   local meshes = {}
 
   -- профиль Potato Forest: асфальт 9м + обочины 2.2м + трава 9м с двух сторон
@@ -931,6 +784,9 @@ local function buildChunk(index, s0, s1)
   meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge", samplesAll)
   meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain", samplesAll)
   meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain", samplesAll)
+
+  obj:createMesh({ meshes })
+  chunks[index] = { object = obj, s0 = s0, s1 = s1 }
 
   -- ВИЗУАЛ БЕЗ КОЛЛИЗИИ: деревья и стена — отдельный объект.
   -- Причина: двусторонние плоскости в одном коллизионном меше с дорогой
@@ -944,102 +800,22 @@ local function buildChunk(index, s0, s1)
     vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
     vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
   end
+  -- очистим nil
   local vm = {}
   for _,x in ipairs(vismeshes) do if x then vm[#vm+1]=x end end
-
-  -- ---- только теперь создаём объекты (всё посчитано, падать уже нечему) ----
-  local obj = spawnObject("level69_chunk_"..tostring(index))
-  local okMesh, errMesh = pcall(function() obj:createMesh({ meshes }) end)
-  if not okMesh then
-    -- не оставляем полу-объект в сцене
-    destroyObject(obj)
-    for i = #ALL_OBJECTS, 1, -1 do
-      if ALL_OBJECTS[i] == obj then table.remove(ALL_OBJECTS, i) end
-    end
-    error(errMesh)
-  end
-  chunks[index] = { object = obj, s0 = s0, s1 = s1 }
-
-  -- запомним, строился ли визуал издалека (все деревья - билборды).
-  -- Когда машина подъедет ближе lodDistance, визуал пересоберётся в PF-меши.
-  local lo, hi = SETTINGS.lodDistance or 120, nil
-  do
-    local mx = (s0 + s1) * 0.5
-    local d = mx - (lastPlayerS or 0)
-    if d < 0 then d = -d end
-    chunks[index].visFar = d > lo
-  end
-
   if #vm > 0 then
     local vo = spawnObject("level69_vis_"..tostring(index))
-    local okVis, errVis = pcall(function() vo:createMesh({ vm }) end)
-    if okVis then
-      chunks[index].visObject = vo
-    else
-      -- лес не построился — дорога всё равно есть, просто без деревьев в этом чанке
-      destroyObject(vo)
-      for i = #ALL_OBJECTS, 1, -1 do
-        if ALL_OBJECTS[i] == vo then table.remove(ALL_OBJECTS, i) end
-      end
-      log("W","level69","vis mesh failed for chunk "..tostring(index)..": "..tostring(errVis or "?"))
-    end
+    vo:createMesh({ vm })
+    chunks[index].visObject = vo
   end
   collisionDirty = true
-end
-
--- Пересобрать ТОЛЬКО визуал чанка (деревья/стена), дорогу не трогаем.
--- Нужно для LOD: чанк, построенный издалека, ставит билборды; подъехали —
--- меняем на нормальные PF-меши. Дорога при этом не пересоздаётся,
--- машина не проваливается.
-local function rebuildVis(index)
-  local c = chunks[index]
-  if not c then return end
-  local s0, s1 = c.s0, c.s1
-  local pad = SETTINGS.meshStep * 2
-  ensurePath(s1 + pad)
-  ensurePathBack(s0 - pad)
-  local samplesAll = samplePath(s0, s1)
-  local samples = {}
-  for _, sp in ipairs(samplesAll) do
-    if not sp.phantom then samples[#samples+1] = sp end
-  end
-  if #samples < 2 then return end
-
-  local vismeshes = {}
-  if SETTINGS.treeWall ~= false then
-    vismeshes[#vismeshes+1] = meshForTreeWall(samples, -1)
-    vismeshes[#vismeshes+1] = meshForTreeWall(samples,  1)
-  end
-  if SETTINGS.treeDensity > 0 then
-    vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
-    vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
-  end
-  local vm = {}
-  for _,x in ipairs(vismeshes) do if x then vm[#vm+1] = x end end
-
-  destroyObject(c.visObject)
-  c.visObject = nil
-  if #vm > 0 then
-    local vo = spawnObject("level69_vis_hi_"..tostring(index))
-    local okVis, errVis = pcall(function() vo:createMesh({ vm }) end)
-    if okVis then
-      c.visObject = vo
-    else
-      destroyObject(vo)
-      for i = #ALL_OBJECTS, 1, -1 do
-        if ALL_OBJECTS[i] == vo then table.remove(ALL_OBJECTS, i) end
-      end
-      log("W","level69","relod failed for chunk "..tostring(index)..": "..tostring(errVis))
-    end
-  end
-  c.visFar = false
 end
 
 local function deleteChunk(index)
   local c = chunks[index]
   if not c then return end
-  destroyObject(c.object)
-  destroyObject(c.visObject)
+  if c.object then c.object:delete() end
+  if c.visObject then c.visObject:delete() end
   chunks[index] = nil
   collisionDirty = true
 end
@@ -1053,10 +829,10 @@ local function playerS()
   if not veh then return lastPlayerS end
   local pos = veh:getPosition()
 
-  -- МАШИНА УЕХАЛА ДАЛЬШЕ ПОСТРОЕННОГО ПУТИ (телепорт, большой прыжок):
-  -- достраиваем путь до её Y, иначе playerS прилипает к pathMax и стриминг
-  -- считает wantHi от устаревшей точки -> дорога никогда не догоняет машину
-  -- (юзер видел обрыв ровно там, где стоял).
+  -- ЕСЛИ МАШИНА УЕХАЛА ДАЛЬШЕ ПОСТРОЕННОГО ПУТИ (телепорт, прыжок):
+  -- достраиваем путь до её Y. Без этого playerS прилипал к pathMax, wantHi
+  -- считался от устаревшей точки, и дорога физически не могла догнать машину.
+  -- [замер: телепорт на y=3000 давал playerS=612]
   do
     local aheadF  = pos.y - (pathY[pathMax] or 0)
     local behindB = (pathY[pathMin] or 0) - pos.y
@@ -1068,30 +844,21 @@ local function playerS()
   end
   -- Без глобальной обрезки: ищем вокруг ПРОШЛОЙ позиции (±600 м), а не [±3000].
   -- Раньше clamp на ±3000 останавливал генерацию после 3 км — дорога кончалась.
-  local best, bestD = lastPlayerS or 0, math.huge
-  local function scanRange(from, to, step)
-    local sv = math.floor(from)
-    while sv <= to do
-      local px, py, pz = pathX[sv], pathY[sv], pathZ[sv]
-      if px then   -- точки на каждом целом s есть, но проверяем на всякий случай
-        local dx, dy, dz = pos.x - px, pos.y - py, (pos.z - pz)*0.2
-        local d = dx*dx + dy*dy + dz*dz
-        if d < bestD then bestD, best = d, sv end
-      end
-      sv = sv + step
-    end
+  local best, bestD = lastPlayerS, math.huge
+  local lo = math.max(pathMin, lastPlayerS - 600)
+  local hi = math.min(pathMax, lastPlayerS + 600)
+  for sv = lo, hi, 2 do
+    local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
+    local d = dx*dx + dy*dy + dz*dz
+    if d < bestD then bestD, best = d, sv end
   end
-  -- Ищем ВОКРУГ прошлой точки, а не глобальный минимум по всему пути:
-  -- дорога петляет и может проходить близко к себе же, тогда глобальный
-  -- минимум «прыгает» на чужой участок -> стриминг уезжает вперёд
-  -- и настоящая дорога под машиной остаётся без чанков (обрыв).
-  local last = lastPlayerS or 0
-  local lo = math.max(pathMin, last - 600)
-  local hi = math.min(pathMax, last + 600)
-  scanRange(lo, hi, 1)
-  -- Если рядом ничего не нашли — расширяем, но НЕ дальше +-2500 от прошлой точки
-  if bestD > 300*300 then
-    scanRange(math.max(pathMin, last - 2500), math.min(pathMax, last + 2500), 2)
+  -- Машина уехала дальше, чем ±600 от прошлого места: расширяем поиск по всему пути
+  if bestD > 550*550 then
+    for sv = pathMin, pathMax, 4 do
+      local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
+      local d = dx*dx + dy*dy + dz*dz
+      if d < bestD then bestD, best = d, sv end
+    end
   end
   lastPlayerS = best
   return best
@@ -1130,36 +897,19 @@ end
 local function streamAndTrim()
   local s = playerS()
 
-  -- Слайдеры «Чанков вперёд/назад» раньше вообще не читались (висели мёртвыми),
-  -- стриминг шёл по метрам. Теперь считаем метры ОТ ЧИСЛА ЧАНКОВ:
-  -- юзер ставит 8 вперёд — значит держим минимум 8 чанков впереди.
-  local aheadChunks  = math.max(2, SETTINGS.chunksAhead or 8)
-  local behindChunks = math.max(0, SETTINGS.chunksBehind or 2)
-  local avgChunk = SETTINGS.baseChunkLength or 250
-  local wantHi = s + math.max(SETTINGS.streamAheadMeters or 0, aheadChunks * avgChunk)
-  local wantLo = s - math.max(SETTINGS.streamBehindMeters or 0, behindChunks * avgChunk)
+  local wantLo = s - SETTINGS.streamBehindMeters
+  local wantHi = s + SETTINGS.streamAheadMeters
 
-  -- строим ДО 3 недостающих чанков за тик.
-  -- ВАЖНО: каждый buildChunk в pcall. Раньше ошибка построения убивала весь
-  -- update() -> renderSettings() ниже не вызывался (ImGui ПРОПАДАЛ),
-  -- а стриминг вставал навсегда (дорога обрывалась). Это и видел юзер.
-  -- Если под машиной или впереди есть дырка, строим БОЛЬШЕ за тик (до 6),
-  -- иначе на быстрой езде дорога не успевает и появляется обрыв.
-  local urgent = 0
-  do
-    local ci = chunkIndexAt(s)
-    for k = ci, ci + 6 do
-      if not chunks[k] then urgent = urgent + 1 end
-    end
-  end
-  local maxPerTick = urgent > 0 and 6 or 3
-
+  -- строим ДО 3 недостающих чанков за тик (короткие чанки = дорога не успевала)
   local built = 0
   local i = chunkIndexAt(wantLo)
-  while built < maxPerTick do
+  while built < 3 do
     local s0, s1 = chunkRange(i)
     if s0 > wantHi then break end
     if not chunks[i] and s1 > wantLo - SETTINGS.baseChunkLength and s0 <= wantHi then
+      -- ГЕОМЕТРИЮ НЕ ТРОГАЕМ. Только защита: одна ошибка построения не должна
+      -- убивать весь update() (иначе ImGui пропадал, стриминг вставал навсегда,
+      -- дорога обрывалась - баг из image-54).
       local okB, errB = pcall(buildChunk, i, s0, s1)
       if okB then
         built = built + 1
@@ -1170,40 +920,13 @@ local function streamAndTrim()
     i = i + 1
     if i > 400 then break end
   end
-  -- LOD: чанки, построенные издалека, при приближении получают PF-меши.
-  -- Не больше одного за тик, чтобы не было рывка.
-  do
-    local lodD = SETTINGS.lodDistance or 120
-    local best, bestD = nil, nil
-    for i, c in pairs(chunks) do
-      if c.visFar then
-        local mid = (c.s0 + c.s1) * 0.5
-        local d = mid - s
-        if d < 0 then d = -d end
-        if d <= lodD + 150 and (not bestD or d < bestD) then best, bestD = i, d end
-      end
-    end
-    if best then pcall(rebuildVis, best) end
-  end
+  if built > 0 and be and be.reloadCollision ~= nil then be:reloadCollision() end
 
-  if built > 0 then pcall(function() if be and be.reloadCollision ~= nil then be:reloadCollision() end end) end
-
-  -- Удаляем только когда впереди УЖЕ есть запас.
-  -- Раньше чанки удалялись сразу, даже если новые ещё не построились ->
-  -- на быстрой езде дорога на секунду исчезала (тот самый обрыв).
-  local aheadCount = 0
-  local ci = chunkIndexAt(s)
-  for k = ci, ci + aheadChunks do
-    if chunks[k] then aheadCount = aheadCount + 1 end
-  end
-  local canTrim = aheadCount >= math.min(aheadChunks, 4)
-
+  -- удаляем только то, что осталось далеко позади/впереди и не является базой
   for i, c in pairs(chunks) do
-    if canTrim then
-      local s0, s1 = chunkRange(i)
-      if s1 < wantLo - avgChunk or s0 > wantHi + avgChunk then
-        deleteChunk(i)
-      end
+    local s0, s1 = chunkRange(i)
+    if s1 < wantLo - SETTINGS.baseChunkLength*2 or s0 > wantHi + SETTINGS.baseChunkLength*2 then
+      deleteChunk(i)
     end
   end
 end
@@ -1212,31 +935,13 @@ end
 -- СТАРТ
 -- ============================================================
 local function rebuild()
-  -- зачищаем ВСЁ, что создали (дорогу И лес/стену), иначе после R
-  -- остаются висящие объекты и на карте растёт мусорный веер
-  for i = #ALL_OBJECTS, 1, -1 do
-    destroyObject(ALL_OBJECTS[i])
-    ALL_OBJECTS[i] = nil
-  end
-  -- добиваем всё, что каким-то образом осталось в дереве под нашими именами
-  local purged = purgeSceneTree()
-  if purged > 0 then log("I","level69","rebuild: purge removed "..purged.." stale objects") end
-  GENERATION = GENERATION + 1
-  for _, c in pairs(chunks) do
-    destroyObject(c.object)
-    destroyObject(c.visObject)
-  end
+  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
   chunks = {}
   pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
   fwdBounds = {0}; bwdBounds = {0}
   pathMin, pathMax = 0, 0
   cursorF = newCursor(0)
   cursorB = newCursor(math.pi)
-  -- s=0 — точка стыка ПЕРЕДНЕГО и ЗАДНЕГО пути.
-  -- Раньше heading здесь был 0, а задний путь начинается с pi ->
-  -- на s=0 скачок ровно 180 градусов: рамка сечения разворачивалась,
-  -- и лента земли около спавна уходила гигантским клином (баг со скринов).
-  -- Берём heading, согласованный с задним направлением (0 +/- pi).
   pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,ROAD_BASE_Z,0,0
   active = true
 
@@ -1244,40 +949,28 @@ local function rebuild()
   ensurePath(half)
   ensurePathBack(-half)
 
-  -- Сборка в защищённом блоке: если один чанк упадёт, остальные всё равно
-  -- построятся, и в лог попадёт причина. Раньше ошибка посреди rebuild
-  -- оставляла сцену пустой ("дорога пропала, лес остался").
-  local okBuild, buildErr = pcall(function()
-    -- чанки вперёд
-    local k = 0
-    while true do
-      ensureFwdChunk(k)
-      local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
-      if s0 >= half then break end
-      buildChunk(k, s0, s1)
-      k = k + 1
-    end
-    -- чанки назад
-    k = 0
-    while true do
-      ensureBwdChunk(k)
-      local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
-      if s1 <= -half then break end
-      buildChunk(-k-1, s0, s1)
-      k = k + 1
-    end
-  end)
-  if not okBuild then
-    log("E","level69","rebuild failed: "..tostring(buildErr))
+  -- чанки вперёд
+  local k = 0
+  while true do
+    ensureFwdChunk(k)
+    local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+    if s0 >= half then break end
+    buildChunk(k, s0, s1)
+    k = k + 1
   end
-  pcall(function() if be and be.reloadCollision ~= nil then be:reloadCollision() end end)
+  -- чанки назад
+  k = 0
+  while true do
+    ensureBwdChunk(k)
+    local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
+    if s1 <= -half then break end
+    buildChunk(-k-1, s0, s1)
+    k = k + 1
+  end
+  if be and be.reloadCollision ~= nil then be:reloadCollision() end
   collisionDirty = false
-
-  local n = 0; for _ in pairs(chunks) do n = n + 1 end
-  log("I","level69","rebuild done: gen="..GENERATION.." chunks="..n..(okBuild and "" or " (WITH ERRORS)"))
 end
 
--- DEBUG STATE (для тестов, не мешает игре)
 -- ============================================================
 -- GUI
 -- ============================================================
@@ -1285,25 +978,8 @@ local function sliderFloat(key, label, minV, maxV)
   local ptr = im.FloatPtr(SETTINGS[key])
   local changed = im.SliderFloat(label, ptr, minV, maxV)
   if changed then
-    applySlider(key, clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV))
-  end
-end
-
--- Какие настройки требуют ПЕРЕгенерации, а какие применяются на лету.
--- Раньше ЛЮБОЙ слайдер (даже «Время суток») вызывал полный rebuild:
--- подёргал ползунок — вся трасса пересоздалась, и на карте копились куски.
-local NEEDS_REBUILD = {
-  noise = true, insanity = true, hillHeight = true, hillFrequency = true,
-  chunksAhead = true, chunksBehind = true,
-}
-local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
-local function applySlider(key, value)
-  SETTINGS[key] = value
-  if NEEDS_REBUILD[key] then
+    SETTINGS[key] = clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)
     settingsDirty = true; settingsChangedAt = os.clock()
-  elseif LIVE_ENV[key] then
-    -- туман и время суток — применяем сразу, без пересборки трассы
-    pcall(M.setupEnvironment)
   end
 end
 
@@ -1311,7 +987,8 @@ local function sliderInt(key, label, minV, maxV)
   local ptr = im.IntPtr(SETTINGS[key])
   local changed = im.SliderInt(label, ptr, minV, maxV)
   if changed then
-    applySlider(key, math.floor(clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)+0.5))
+    SETTINGS[key] = math.floor(clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)+0.5)
+    settingsDirty = true; settingsChangedAt = os.clock()
   end
 end
 
@@ -1370,15 +1047,6 @@ local function update(dtReal, dtSim, dtRaw)
     return
   end
   local now = os.clock()
-  -- позиция машины в мире: нужна meshForTrees для LOD деревьев.
-  -- Без этого ВСЯ ветка билбордов не работала (слайдер "LOD" был мёртвым).
-  pcall(function()
-    local veh = be and be:getPlayerVehicle(0)
-    if veh then
-      local pos = veh:getPosition()
-      SETTINGS._camPosX, SETTINGS._camPosY = pos.x, pos.y
-    end
-  end)
   if now - lastBuildTime >= 0.15 then
     lastBuildTime = now
     local okS, errS = pcall(streamAndTrim)
@@ -1389,8 +1057,7 @@ local function update(dtReal, dtSim, dtRaw)
     local okR, errR = pcall(rebuild)
     if not okR then log("E","level69","rebuild failed: "..tostring(errR)) end
   end
-  -- GUI рисуем ВСЕГДА, даже если выше что-то упало:
-  -- пропавший ImGui = юзер не может вернуть трассу
+  -- GUI рисуем ВСЕГДА: пропавший ImGui = юзер не может вернуть трассу
   local okUi, errUi = pcall(renderSettings)
   if not okUi then log("E","level69","renderSettings failed: "..tostring(errUi)) end
 end
@@ -1441,14 +1108,7 @@ end
 
 function M.stop()
   active = false
-  for i = #ALL_OBJECTS, 1, -1 do
-    destroyObject(ALL_OBJECTS[i])
-    ALL_OBJECTS[i] = nil
-  end
-  for _, c in pairs(chunks) do
-    destroyObject(c.object)
-    destroyObject(c.visObject)
-  end
+  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
   chunks = {}
   if be and be.reloadCollision and be.reloadCollision ~= nil then be:reloadCollision() end
 end
