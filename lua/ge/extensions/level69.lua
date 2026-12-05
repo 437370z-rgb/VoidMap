@@ -20,7 +20,7 @@ local CFG = {
   seed = 69001,
 
   -- чанки
-  minChunkLength = 15,
+  minChunkLength = 50,
   maxChunkLength = 400,
   baseChunkLength = 250,
   chunksAhead = 8,
@@ -49,7 +49,11 @@ local CFG = {
   -- защита
   minTurnRadius = 40.0,    -- минимальный радиус поворота (м), физически проходимый
   bridgeClearance = 9.0,   -- высота моста над нижней дорогой при пересечении
-  maxLiveChunks = 24,
+  -- покрытие СТРИМИНГА в метрах (не в чанках): при коротких чанках
+  -- число чанков растёт, но дорога всегда есть под колёсами
+  streamAheadMeters = 1600,
+  streamBehindMeters = 500,
+  maxLiveChunks = 60,
 }
 
 local SETTINGS = {}
@@ -385,37 +389,115 @@ local function meshForGrass(samples, side, material)
   local rows = {}
   for i, p in ipairs(samples) do
     local right, up = frameAt(p)
+    -- 3 полосы: обочина -> газон -> "юбка" вниз (скрывает край мира)
     rows[i] = {
       a = offsetPoint(p, right, up, side*half, 0.02),
-      b = offsetPoint(p, right, up, side*outer, -0.4), -- газон чуть ниже/под уклон
+      b = offsetPoint(p, right, up, side*outer, -0.5),
+      c = offsetPoint(p, right, up, side*(outer + 25), -9.0),
       n = up, s = p.s,
     }
   end
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
-    local i0 = addVertex(mesh, A.a, 0, A.s/8, A.n)
-    local i1 = addVertex(mesh, A.b, 1, A.s/8, A.n)
-    local i2 = addVertex(mesh, B.b, 1, B.s/8, B.n)
-    local i3 = addVertex(mesh, B.a, 0, B.s/8, B.n)
-    tri(mesh, i0, i2, i1)
-    tri(mesh, i0, i3, i2)
+    -- полоса 1: обочина -> газон
+    local a0 = addVertex(mesh, A.a, 0, A.s/8, A.n)
+    local a1 = addVertex(mesh, A.b, 1, A.s/8, A.n)
+    local b1 = addVertex(mesh, B.b, 1, B.s/8, B.n)
+    local b0 = addVertex(mesh, B.a, 0, B.s/8, B.n)
+    tri(mesh, a0, b1, a1)
+    tri(mesh, a0, b0, b1)
+    -- полоса 2: газон -> юбка вниз
+    local c0 = addVertex(mesh, A.b, 0, A.s/8, A.n)
+    local c1 = addVertex(mesh, A.c, 1, A.s/8, A.n)
+    local d1 = addVertex(mesh, B.c, 1, B.s/8, B.n)
+    local d0 = addVertex(mesh, B.b, 0, B.s/8, B.n)
+    tri(mesh, c0, d1, c1)
+    tri(mesh, c0, d0, d1)
   end
   return mesh
 end
 
--- Простой "столб-дерево": конус из 6 граней (билборд позже)
+-- ДОРОЖНАЯ РАЗМЕТКА: прерывистая центральная + сплошные краевые.
+-- Рисуем тонкими лентами чуть выше полотна (lift 0.02 м).
+local function meshForMarkings(samples)
+  local mesh = newMesh("level69_asphalt_line")
+  local half = SETTINGS.roadWidth*0.5
+  local lineW = 0.15
+  local dashOn, dashOff = 4.0, 8.0
+  local totalLen = samples[#samples].s - samples[1].s
+  local period = dashOn + dashOff
+
+  -- Краевые линии (сплошные) слева и справа
+  for _, sd in ipairs({-1, 1}) do
+    local rows = {}
+    for i, p in ipairs(samples) do
+      local right, up = frameAt(p)
+      local off = sd*(half - 0.25)
+      rows[i] = {
+        a = offsetPoint(p, right, up, off - lineW*0.5, 0.03),
+        b = offsetPoint(p, right, up, off + lineW*0.5, 0.03),
+        n = up, s = p.s,
+      }
+    end
+    for i = 1, #rows-1 do
+      local A, B = rows[i], rows[i+1]
+      local i0 = addVertex(mesh, A.a, 0, A.s/4, A.n)
+      local i1 = addVertex(mesh, A.b, 1, A.s/4, A.n)
+      local i2 = addVertex(mesh, B.b, 1, B.s/4, B.n)
+      local i3 = addVertex(mesh, B.a, 0, B.s/4, B.n)
+      tri(mesh, i0, i2, i1)
+      tri(mesh, i0, i3, i2)
+    end
+  end
+
+  -- Центральная прерывистая: штрихи 4 м через 8 м
+  local done = 0
+  while done + dashOn <= totalLen do
+    local a0 = samples[1].s + done
+    local a1 = a0 + dashOn
+    local rows = {}
+    for i, p in ipairs(samples) do
+      if p.s >= a0 - 0.01 and p.s <= a1 + 0.01 then
+        local right, up = frameAt(p)
+        rows[#rows+1] = {
+          a = offsetPoint(p, right, up, -lineW*0.5, 0.03),
+          b = offsetPoint(p, right, up,  lineW*0.5, 0.03),
+          n = up, s = p.s,
+        }
+      elseif p.s > a1 then
+        break
+      end
+    end
+    for i = 1, #rows-1 do
+      local A, B = rows[i], rows[i+1]
+      local i0 = addVertex(mesh, A.a, 0, A.s/4, A.n)
+      local i1 = addVertex(mesh, A.b, 1, A.s/4, A.n)
+      local i2 = addVertex(mesh, B.b, 1, B.s/4, B.n)
+      local i3 = addVertex(mesh, B.a, 0, B.s/4, B.n)
+      tri(mesh, i0, i2, i1)
+      tri(mesh, i0, i3, i2)
+    end
+    done = done + period
+  end
+  if #mesh.verts == 0 then return nil end
+  return mesh
+end
+
+-- ДЕРЕВЬЯ: билборды с настоящей текстурой ели (Potato Forest tree0).
+-- Вместо конусов-пик — прямоугольник с альфа-тестом, всегда перпендикулярен
+-- взгляду камеры (в вёрстке просто два перпендикулярных креста, чтобы
+-- дерево выглядело объёмным с любого ракурса).
 local function meshForTrees(samples, side, density, idx)
+  if density <= 0 then return nil end
   local mesh = newMesh("level69_tree")
   local half = SETTINGS.roadWidth*0.5
-  local spacing = lerp(30.0, 6.0, density/10)
+  local spacing = lerp(26.0, 5.0, density/10)
   local target = lerp(0.0, 1.0, density/10)
-  local count = 0
   local s = samples[1].s
   local sEnd = samples[#samples].s
   while s < sEnd do
-    local r = hash(idx*97.3 + s*0.77)
+    local r = hash(idx*97.3 + s*0.77 + side*13.1)
     if r < target then
-      -- позиция: на газоне, со стороны side
       local p = nil
       for i = 1, #samples-1 do
         if s >= samples[i].s and s <= samples[i+1].s then
@@ -432,48 +514,33 @@ local function meshForTrees(samples, side, density, idx)
       end
       if p then
         local right, up = frameAt(p)
-        local off = side*(half + 3.0 + hash(idx*3.3+s)*4.0)
-        local base = offsetPoint(p, right, up, off, -0.3)
-        local h = 7.0 + hash(idx*5.1+s)*8.0
-        local rw = 1.6 + hash(idx*7.7+s)*1.4
-        -- конус: 6 сторон
-        local sides = 6
-        local top = {x=base.x, y=base.y, z=base.z+h}
-        local ring = {}
-        for k = 0, sides-1 do
-          local ang = 2*math.pi*k/sides
-          ring[k+1] = {x=base.x+math.cos(ang)*rw, y=base.y+math.sin(ang)*rw, z=base.z}
+        -- деревья отступают от обочины: 3..14 м вглубь
+        local off = side*(half + 4.0 + math.floor(hash(idx*3.3+s+side)*4)*7.0)
+        local base = offsetPoint(p, right, up, off, -0.25)
+        local h = 9.0 + hash(idx*5.1+s)*9.0     -- 9..18 м
+        local w = h*0.42                         -- пропорция текстуры 1:2
+        -- билборд крестом: 2 плоскости под 90°
+        for rot = 0, 1 do
+          local a = rot*math.pi*0.5
+          local dx, dy = math.cos(a), math.sin(a)
+          local n = {x=-dy*0.3, y=dx*0.3, z=1}
+          local b1 = {x=base.x - dx*w*0.5, y=base.y - dy*w*0.5, z=base.z}
+          local b2 = {x=base.x + dx*w*0.5, y=base.y + dy*w*0.5, z=base.z}
+          local t1 = {x=b1.x, y=b1.y, z=base.z+h}
+          local t2 = {x=b2.x, y=b2.y, z=base.z+h}
+          local i0 = addVertex(mesh, b1, 0, 1, n)
+          local i1 = addVertex(mesh, b2, 1, 1, n)
+          local i2 = addVertex(mesh, t2, 1, 0, n)
+          local i3 = addVertex(mesh, t1, 0, 0, n)
+          tri(mesh, i0, i2, i1)
+          tri(mesh, i0, i3, i2)
         end
-        local nTop = {x=0,y=0,z=1}
-        local iTop = addVertex(mesh, top, 0.5, 1, nTop)
-        for k = 1, sides do
-          local a = ring[k]
-          local b = ring[k%sides+1]
-          local na = {x=(a.x-base.x)/rw, y=(a.y-base.y)/rw, z=0.3}
-          local nb = {x=(b.x-base.x)/rw, y=(b.y-base.y)/rw, z=0.3}
-          local ia = addVertex(mesh, a, 0, 0, na)
-          local ib = addVertex(mesh, b, 1, 0, nb)
-          tri(mesh, ia, ib, iTop)
-        end
-        count = count + 1
       end
     end
     s = s + spacing
   end
-  if count == 0 then return nil end
+  if #mesh.verts == 0 then return nil end
   return mesh
-end
-
--- ============================================================
--- ЧАНКИ
--- ============================================================
-local function spawnObject(name)
-  local obj = createObject("ProceduralMesh")
-  obj:setPosition(vec3(0,0,0))
-  obj.canSave = false
-  obj:registerObject(name)
-  scenetree.MissionGroup:add(obj.obj)
-  return obj
 end
 
 -- Сэмплируем участок пути [s0, s1] с шагом SETTINGS.meshStep
@@ -518,7 +585,11 @@ local function buildChunk(index, s0, s1)
   local road = meshForRoad(samples, "level69_asphalt")
   meshes[#meshes+1] = road
 
-  -- газон по обе стороны, если tris позволяют
+  -- разметка (центр + края)
+  local marks = meshForMarkings(samples)
+  if marks then meshes[#meshes+1] = marks end
+
+  -- газон по обе стороны
   local grassL = meshForGrass(samples, -1, "level69_grass")
   local grassR = meshForGrass(samples,  1, "level69_grass")
   meshes[#meshes+1] = grassL
@@ -548,18 +619,30 @@ end
 -- ============================================================
 -- ПОТОКОВАЯ ГЕНЕРАЦИЯ
 -- ============================================================
+local lastPlayerS = 0
 local function playerS()
   local veh = be and be:getPlayerVehicle(0)
-  if not veh then return 0 end
+  if not veh then return lastPlayerS end
   local pos = veh:getPosition()
-  local best, bestD = 0, math.huge
-  local lo = math.max(pathMin, -3000)
-  local hi = math.min(pathMax, 3000)
+  -- Без глобальной обрезки: ищем вокруг ПРОШЛОЙ позиции (±600 м), а не [±3000].
+  -- Раньше clamp на ±3000 останавливал генерацию после 3 км — дорога кончалась.
+  local best, bestD = lastPlayerS, math.huge
+  local lo = math.max(pathMin, lastPlayerS - 600)
+  local hi = math.min(pathMax, lastPlayerS + 600)
   for sv = lo, hi, 2 do
     local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
     local d = dx*dx + dy*dy + dz*dz
     if d < bestD then bestD, best = d, sv end
   end
+  -- Машина уехала дальше, чем ±600 от прошлого места: расширяем поиск по всему пути
+  if bestD > 550*550 then
+    for sv = pathMin, pathMax, 4 do
+      local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
+      local d = dx*dx + dy*dy + dz*dz
+      if d < bestD then bestD, best = d, sv end
+    end
+  end
+  lastPlayerS = best
   return best
 end
 
@@ -596,29 +679,28 @@ end
 local function streamAndTrim()
   local s = playerS()
 
-  -- цель: покрыть [s - behind, s + ahead] по расстоянию, а не по числу чанков
-  local behindDist = SETTINGS.chunksBehind * SETTINGS.baseChunkLength
-  local aheadDist  = SETTINGS.chunksAhead  * SETTINGS.baseChunkLength
-  local wantLo, wantHi = s - behindDist, s + aheadDist
+  local wantLo = s - SETTINGS.streamBehindMeters
+  local wantHi = s + SETTINGS.streamAheadMeters
 
-  -- построить недостающие чанки, покрывающие диапазон (по одному за вызов)
+  -- строим ДО 3 недостающих чанков за тик (короткие чанки = дорога не успевала)
+  local built = 0
   local i = chunkIndexAt(wantLo)
-  while true do
+  while built < 3 do
     local s0, s1 = chunkRange(i)
     if s0 > wantHi then break end
-    if not chunks[i] and s1 > wantLo and s0 <= wantHi then
+    if not chunks[i] and s1 > wantLo - SETTINGS.baseChunkLength and s0 <= wantHi then
       buildChunk(i, s0, s1)
-      if be and be.reloadCollision ~= nil then be:reloadCollision() end
-      return
+      built = built + 1
     end
     i = i + 1
-    if i > 200 then break end
+    if i > 400 then break end
   end
+  if built > 0 and be and be.reloadCollision ~= nil then be:reloadCollision() end
 
-  -- удалить чанки вне диапазона
+  -- удаляем только то, что осталось далеко позади/впереди и не является базой
   for i, c in pairs(chunks) do
     local s0, s1 = chunkRange(i)
-    if s1 < wantLo - SETTINGS.baseChunkLength or s0 > wantHi + SETTINGS.baseChunkLength then
+    if s1 < wantLo - SETTINGS.baseChunkLength*2 or s0 > wantHi + SETTINGS.baseChunkLength*2 then
       deleteChunk(i)
     end
   end
@@ -764,9 +846,11 @@ function M.setupEnvironment()
   end
   local li = scenetree.findObject("theLevelInfo")
   if li then
-    -- видимость 500м → fogDensity подобрать позже в игре
-    li.fogDensity = 0.0009
-    li.visibleDistance = math.max(SETTINGS.fogVisibility*2, 2000)
+    -- видимость из ползунка: exp2-туман, при котором объекты за N метров
+    -- почти полностью растворяются: density ≈ 1.8/N
+    local vis = math.max(SETTINGS.fogVisibility, 50)
+    li.fogDensity = 1.8/vis
+    li.visibleDistance = math.max(vis*3, 1500)
   end
 end
 
@@ -808,7 +892,10 @@ function M.onClientPostStartMission(levelPath)
 end
 
 function M.onVehicleResetted(vehicleId)
-  if active then M.regenerate(math.random(1,2147483646)) end
+  -- НЕ перегенерируем: раньше ресет (после падения) строил НОВУЮ трассу
+  -- под машиной — она оказывалась в воздухе над незнакомой дорогой.
+  -- Вместо этого просто убеждаемся, что чанки вокруг есть.
+  if active and not next(chunks) then rebuild() end
 end
 
 function M.onVehicleSpawned(vehicleId)

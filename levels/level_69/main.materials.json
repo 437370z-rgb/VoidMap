@@ -5,10 +5,52 @@
     "class": "Material",
     "groundType": "ASPHALT",
     "Stages": [
-      { "baseColorFactor": [0.23,0.24,0.26,1], "roughnessFactor": 0.9, "metallicFactor": 0 },
-      { }, { }, { }
+      {
+        "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_b.png",
+        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_nm.png",
+        "normalMapStrength": 0.6,
+        "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png",
+        "baseColorFactor": [
+          0.85,
+          0.85,
+          0.87,
+          1
+        ],
+        "metallicFactor": 0,
+        "roughnessFactor": 0.95
+      },
+      {},
+      {},
+      {}
     ],
-    "materialTag0": "beamng", "materialTag1": "RoadAndPath", "version": 1.5
+    "materialTag0": "beamng",
+    "materialTag1": "RoadAndPath",
+    "version": 1.5
+  },
+  "level69_asphalt_line": {
+    "name": "level69_asphalt_line",
+    "mapTo": "level69_asphalt_line",
+    "class": "Material",
+    "groundType": "ASPHALT",
+    "Stages": [
+      {
+        "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_b.png",
+        "baseColorFactor": [
+          3.2,
+          3.2,
+          3.3,
+          1
+        ],
+        "metallicFactor": 0,
+        "roughnessFactor": 0.8
+      },
+      {},
+      {},
+      {}
+    ],
+    "materialTag0": "beamng",
+    "materialTag1": "RoadAndPath",
+    "version": 1.5
   },
   "level69_grass": {
     "name": "level69_grass",
@@ -16,20 +58,78 @@
     "class": "Material",
     "groundType": "GRASS",
     "Stages": [
-      { "baseColorFactor": [0.17,0.26,0.12,1], "roughnessFactor": 0.95, "metallicFactor": 0 },
-      { }, { }, { }
+      {
+        "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_b.png",
+        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_nm.png",
+        "normalMapStrength": 0.5,
+        "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_r.png",
+        "baseColorFactor": [
+          0.9,
+          0.92,
+          0.9,
+          1
+        ],
+        "metallicFactor": 0,
+        "roughnessFactor": 1
+      },
+      {},
+      {},
+      {}
     ],
-    "materialTag0": "beamng", "materialTag1": "Terrain", "version": 1.5
+    "materialTag0": "beamng",
+    "materialTag1": "Terrain",
+    "version": 1.5
+  },
+  "level69_treewall": {
+    "name": "level69_treewall",
+    "mapTo": "level69_treewall",
+    "class": "Material",
+    "Stages": [
+      {
+        "colorMap": "/levels/level_69/art/world/pbrtex/treewall_bc1.png",
+        "opacityMap": "/levels/level_69/art/world/pbrtex/treewall_o.png",
+        "baseColorFactor": [
+          0.55,
+          0.6,
+          0.55,
+          1
+        ]
+      },
+      {},
+      {},
+      {}
+    ],
+    "alphaRef": 116,
+    "alphaTest": true,
+    "doubleSided": true,
+    "groundType": "WOOD",
+    "translucentBlendOp": "None",
+    "version": 1.5
   },
   "level69_tree": {
     "name": "level69_tree",
     "mapTo": "level69_tree",
     "class": "Material",
-    "groundType": "GRASS",
     "Stages": [
-      { "baseColorFactor": [0.09,0.15,0.07,1], "roughnessFactor": 1.0, "metallicFactor": 0 },
-      { }, { }, { }
+      {
+        "colorMap": "/levels/level_69/art/world/pbrtex/tree0_bc1.png",
+        "opacityMap": "/levels/level_69/art/world/pbrtex/tree0_o.png",
+        "baseColorFactor": [
+          0.75,
+          0.8,
+          0.75,
+          1
+        ]
+      },
+      {},
+      {},
+      {}
     ],
-    "materialTag0": "beamng", "materialTag1": "Vegetation", "version": 1.5
+    "alphaRef": 120,
+    "alphaTest": true,
+    "doubleSided": true,
+    "groundType": "WOOD",
+    "translucentBlendOp": "None",
+    "version": 1.5
   }
 }

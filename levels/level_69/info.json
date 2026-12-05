@@ -2,7 +2,7 @@
   "title": "level-69",
   "description": "Бесконечное шоссе в лесу. Backrooms Level 69. Процедурная генерация, средний туман, вечер.",
   "authors": "Vite Nexon",
-  "version": "0.1.4",
+  "version": "0.2.0",
   "defaultSpawnPointName": "spawn_default",
   "size": [
     1024,
