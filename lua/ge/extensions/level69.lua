@@ -27,10 +27,7 @@ local CFG = {
   chunksBehind = 2,
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
 
-  -- дорога
-  roadWidth = 12.0,
-  shoulderWidth = 1.6,     -- полоса отбойника/обочины
-  grassWidth = 40.0,       -- газон по краям
+  -- дорога (профиль зафиксирован 1:1 по Potato Forest — 9 м асфальт)
   meshStep = 6.0,          -- шаг продольной сетки (м); 250/6 ≈ 42 сегмента
   maxGradePercent = 9.0,   -- максимальный продольный уклон
   maxUpgradePercent = 15.0,-- уклон для перестраховочного моста
@@ -356,131 +353,83 @@ local function offsetPoint(p, right, up, off, lift)
   }
 end
 
--- Полотно дороги: две полосы по краям, winding (a,c,b),(b,c,d)
-local function meshForRoad(samples, material)
-  local mesh = newMesh(material)
-  local half = SETTINGS.roadWidth*0.5
-  local rows = {}
-  for i, p in ipairs(samples) do
-    local right, up = frameAt(p)
-    rows[i] = {
-      l = offsetPoint(p, right, up, -half, 0),
-      r = offsetPoint(p, right, up,  half, 0),
-      n = up, s = p.s, p = p,
-    }
-  end
-  for i = 1, #rows-1 do
-    local a, b = rows[i], rows[i+1]
-    local i0 = addVertex(mesh, a.l, 0, a.s/12, a.n)
-    local i1 = addVertex(mesh, a.r, 1, a.s/12, a.n)
-    local i2 = addVertex(mesh, b.r, 1, b.s/12, b.n)
-    local i3 = addVertex(mesh, b.l, 0, b.s/12, b.n)
-    tri(mesh, i0, i2, i1)
-    tri(mesh, i0, i3, i2)
-  end
-  return mesh
-end
+-- ПРОФИЛЬ ДОРОГИ 1:1 КАК В POTATO FOREST (замерено из их .dae):
+--   асфальт  4.5 + 4.5 м  (центр чуть выше краёв — "корона")
+--   обочина  2.2 м с уклоном вниз ~0.6 м (гравий/трава)
+--   откос    ещё ~9 м вниз-наружу, трава
+-- Все три полосы идут одним профилем с обеих сторон — дорога симметрична.
+local PROFILE = {
+  asphaltHalf = 4.5,
+  shoulderW   = 2.2,
+  shoulderDrop= 0.30,
+  crownRise   = 0.06,   -- центр выше края на 6 см
+  slopeW      = 9.0,
+  slopeDrop   = 2.2,
+}
 
--- Газон по краям (две ленты)
-local function meshForGrass(samples, side, material)
+-- Построить ленту по профилю. offsets[i] = {off, dz, u}
+local function buildRibbon(samples, offsets, material)
   local mesh = newMesh(material)
-  local half = SETTINGS.roadWidth*0.5
-  local outer = half + SETTINGS.grassWidth
   local rows = {}
   for i, p in ipairs(samples) do
     local right, up = frameAt(p)
-    -- 3 полосы: обочина -> газон -> "юбка" вниз (скрывает край мира)
-    rows[i] = {
-      a = offsetPoint(p, right, up, side*half, 0.02),
-      b = offsetPoint(p, right, up, side*outer, -0.5),
-      c = offsetPoint(p, right, up, side*(outer + 25), -9.0),
-      n = up, s = p.s,
-    }
+    local pts = {}
+    for j, o in ipairs(offsets) do
+      pts[j] = offsetPoint(p, right, up, o.off, o.dz)
+    end
+    rows[i] = { pts = pts, n = up, s = p.s }
   end
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
-    -- полоса 1: обочина -> газон
-    local a0 = addVertex(mesh, A.a, 0, A.s/8, A.n)
-    local a1 = addVertex(mesh, A.b, 1, A.s/8, A.n)
-    local b1 = addVertex(mesh, B.b, 1, B.s/8, B.n)
-    local b0 = addVertex(mesh, B.a, 0, B.s/8, B.n)
-    tri(mesh, a0, b1, a1)
-    tri(mesh, a0, b0, b1)
-    -- полоса 2: газон -> юбка вниз
-    local c0 = addVertex(mesh, A.b, 0, A.s/8, A.n)
-    local c1 = addVertex(mesh, A.c, 1, A.s/8, A.n)
-    local d1 = addVertex(mesh, B.c, 1, B.s/8, B.n)
-    local d0 = addVertex(mesh, B.b, 0, B.s/8, B.n)
-    tri(mesh, c0, d1, c1)
-    tri(mesh, c0, d0, d1)
+    for j = 1, #offsets-1 do
+      local u0, u1 = offsets[j].u, offsets[j+1].u
+      local i0 = addVertex(mesh, A.pts[j],   u0, A.s/12, A.n)
+      local i1 = addVertex(mesh, A.pts[j+1], u1, A.s/12, A.n)
+      local i2 = addVertex(mesh, B.pts[j+1], u1, B.s/12, B.n)
+      local i3 = addVertex(mesh, B.pts[j],   u0, B.s/12, B.n)
+      tri(mesh, i0, i2, i1)
+      tri(mesh, i0, i3, i2)
+    end
   end
   return mesh
 end
 
--- ДОРОЖНАЯ РАЗМЕТКА: прерывистая центральная + сплошные краевые.
--- Рисуем тонкими лентами чуть выше полотна (lift 0.02 м).
-local function meshForMarkings(samples)
-  local mesh = newMesh("level69_asphalt_line")
-  local half = SETTINGS.roadWidth*0.5
-  local lineW = 0.15
-  local dashOn, dashOff = 4.0, 8.0
-  local totalLen = samples[#samples].s - samples[1].s
-  local period = dashOn + dashOff
-
-  -- Краевые линии (сплошные) слева и справа
-  for _, sd in ipairs({-1, 1}) do
-    local rows = {}
-    for i, p in ipairs(samples) do
-      local right, up = frameAt(p)
-      local off = sd*(half - 0.25)
-      rows[i] = {
-        a = offsetPoint(p, right, up, off - lineW*0.5, 0.03),
-        b = offsetPoint(p, right, up, off + lineW*0.5, 0.03),
-        n = up, s = p.s,
-      }
-    end
-    for i = 1, #rows-1 do
-      local A, B = rows[i], rows[i+1]
-      local i0 = addVertex(mesh, A.a, 0, A.s/4, A.n)
-      local i1 = addVertex(mesh, A.b, 1, A.s/4, A.n)
-      local i2 = addVertex(mesh, B.b, 1, B.s/4, B.n)
-      local i3 = addVertex(mesh, B.a, 0, B.s/4, B.n)
-      tri(mesh, i0, i2, i1)
-      tri(mesh, i0, i3, i2)
-    end
+-- АСФАЛЬТ: 9 м, корона 6 см, UV поперёк 0..1 (текстура road_basecolor)
+local function meshForRoad(samples, material)
+  local h = PROFILE.asphaltHalf
+  local offs = {}
+  -- 5 точек поперёк: -4.5, -2.25, 0, 2.25, 4.5
+  for j = 0, 4 do
+    local t = j/4
+    local off = -h + 2*h*t
+    local dz = PROFILE.crownRise * (1 - math.abs(t*2-1))
+    offs[#offs+1] = { off = off, dz = dz, u = t }
   end
+  return buildRibbon(samples, offs, material)
+end
 
-  -- Центральная прерывистая: штрихи 4 м через 8 м
-  local done = 0
-  while done + dashOn <= totalLen do
-    local a0 = samples[1].s + done
-    local a1 = a0 + dashOn
-    local rows = {}
-    for i, p in ipairs(samples) do
-      if p.s >= a0 - 0.01 and p.s <= a1 + 0.01 then
-        local right, up = frameAt(p)
-        rows[#rows+1] = {
-          a = offsetPoint(p, right, up, -lineW*0.5, 0.03),
-          b = offsetPoint(p, right, up,  lineW*0.5, 0.03),
-          n = up, s = p.s,
-        }
-      elseif p.s > a1 then
-        break
-      end
-    end
-    for i = 1, #rows-1 do
-      local A, B = rows[i], rows[i+1]
-      local i0 = addVertex(mesh, A.a, 0, A.s/4, A.n)
-      local i1 = addVertex(mesh, A.b, 1, A.s/4, A.n)
-      local i2 = addVertex(mesh, B.b, 1, B.s/4, B.n)
-      local i3 = addVertex(mesh, B.a, 0, B.s/4, B.n)
-      tri(mesh, i0, i2, i1)
-      tri(mesh, i0, i3, i2)
-    end
-    done = done + period
-  end
-  if #mesh.verts == 0 then return nil end
-  return mesh
+-- ОБОЧИНА: от края асфальта наружу 2.2 м, вниз 0.30 м (материал с edge-маской)
+local function meshForShoulder(samples, side, material)
+  local h = PROFILE.asphaltHalf
+  local offs = {
+    { off = side*h,                     dz = 0.0,                  u = 0.0 },
+    { off = side*(h + PROFILE.shoulderW*0.5), dz = -PROFILE.shoulderDrop*0.5, u = 0.5 },
+    { off = side*(h + PROFILE.shoulderW),     dz = -PROFILE.shoulderDrop,     u = 1.0 },
+  }
+  return buildRibbon(samples, offs, material)
+end
+
+-- ТРАВА/ОТКОС: от обочины ещё 9 м наружу и 2.2 м вниз, потом "юбка" в пустоту
+local function meshForGrass(samples, side, material)
+  local h = PROFILE.asphaltHalf
+  local o0 = h + PROFILE.shoulderW
+  local offs = {
+    { off = side*o0,                                    dz = -PROFILE.shoulderDrop,                 u = 0.0 },
+    { off = side*(o0 + PROFILE.slopeW*0.5),             dz = -PROFILE.shoulderDrop - PROFILE.slopeDrop*0.5, u = 0.5 },
+    { off = side*(o0 + PROFILE.slopeW),                 dz = -PROFILE.shoulderDrop - PROFILE.slopeDrop,     u = 1.0 },
+    { off = side*(o0 + PROFILE.slopeW + 18),            dz = -PROFILE.shoulderDrop - PROFILE.slopeDrop - 12, u = 1.5 },
+  }
+  return buildRibbon(samples, offs, material)
 end
 
 -- ДЕРЕВЬЯ: билборды с настоящей текстурой ели (Potato Forest tree0).
@@ -490,8 +439,8 @@ end
 local function meshForTrees(samples, side, density, idx)
   if density <= 0 then return nil end
   local mesh = newMesh("level69_tree")
-  local half = SETTINGS.roadWidth*0.5
-  local spacing = lerp(26.0, 5.0, density/10)
+  local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW   -- 6.7 м от оси
+  local spacing = lerp(22.0, 4.5, density/10)
   local target = lerp(0.0, 1.0, density/10)
   local s = samples[1].s
   local sEnd = samples[#samples].s
@@ -514,9 +463,12 @@ local function meshForTrees(samples, side, density, idx)
       end
       if p then
         local right, up = frameAt(p)
-        -- деревья отступают от обочины: 3..14 м вглубь
-        local off = side*(half + 4.0 + math.floor(hash(idx*3.3+s+side)*4)*7.0)
-        local base = offsetPoint(p, right, up, off, -0.25)
+        -- первый ряд сразу за травой (9 м от оси), дальше 3 ряда вглубь
+        local row = math.floor(hash(idx*3.3+s+side)*4)
+        local off = side*(treeline + 2.3 + row*6.5)
+        -- высота земли на откосе падает: компенсируем, чтобы ствол стоял на траве
+        local groundDrop = -PROFILE.shoulderDrop - PROFILE.slopeDrop*math.min(1, (math.abs(off)-treeline)/PROFILE.slopeW)
+        local base = offsetPoint(p, right, up, off, groundDrop - 0.15)
         local h = 9.0 + hash(idx*5.1+s)*9.0     -- 9..18 м
         local w = h*0.42                         -- пропорция текстуры 1:2
         -- билборд крестом: 2 плоскости под 90°
@@ -582,20 +534,14 @@ local function buildChunk(index, s0, s1)
   local obj = spawnObject("level69_chunk_"..tostring(index))
   local meshes = {}
 
-  local road = meshForRoad(samples, "level69_asphalt")
-  meshes[#meshes+1] = road
+  -- профиль Potato Forest: асфальт 9м + обочины 2.2м + трава 9м с двух сторон
+  meshes[#meshes+1] = meshForRoad(samples, "level69_road")
+  meshes[#meshes+1] = meshForShoulder(samples, -1, "level69_edge")
+  meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge")
+  meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain")
+  meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain")
 
-  -- разметка (центр + края)
-  local marks = meshForMarkings(samples)
-  if marks then meshes[#meshes+1] = marks end
-
-  -- газон по обе стороны
-  local grassL = meshForGrass(samples, -1, "level69_grass")
-  local grassR = meshForGrass(samples,  1, "level69_grass")
-  meshes[#meshes+1] = grassL
-  meshes[#meshes+1] = grassR
-
-  -- деревья (опционально)
+  -- деревья/стена леса с двух сторон
   if SETTINGS.treeDensity > 0 then
     local t1 = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
     local t2 = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
@@ -777,8 +723,7 @@ local function renderSettingsContents()
   sliderInt("hillFrequency", "Частота холмов (0..10)", 0, 10)
   im.Separator()
   im.Text("ДОРОГА")
-  sliderFloat("roadWidth", "Ширина дороги (м)", 8, 16)
-  sliderFloat("grassWidth", "Газон по краям (м)", 10, 60)
+  im.Text("Профиль как в Potato Forest (9 м + обочина 2.2 м)")
   im.Separator()
   im.Text("МИР")
   sliderInt("treeDensity", "Плотность деревьев (0..10)", 0, 10)
