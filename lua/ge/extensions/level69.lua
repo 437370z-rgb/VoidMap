@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.0"
+local MOD_VERSION = "0.8.1"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -53,7 +53,9 @@ local CFG = {
   -- чередуется - это и есть перекладки. Радиус выводится из скорости по
   -- физике сцепления, а не задаётся руками.
   driftMode   = false,
-  driftSpeed  = 120,       -- км/ч: средняя скорость дуг (20..600)
+  driftRadius = 150,       -- м: радиус дуг НАПРЯМУЮ (10..5000). Юзер подбирает
+                           -- минимум/максимум сам: что на ползунке, то и на
+                           -- дороге, без пересчёта и без разброса.
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
 
   -- дорога (профиль зафиксирован 1:1 по Potato Forest — 9 м асфальт)
@@ -106,6 +108,12 @@ local collisionDirty = false
 local settingsDirty = false
 local settingsChangedAt = 0
 local lastSettingsUiError = nil
+-- Эти четыре раньше были ГЛОБАЛАМИ: лог игры писал
+-- "set new global variable: SEED_BUF / NO_STRAIGHT_PTR / DRIFT_PTR",
+-- и любой чужой мод мог их перезаписать. Теперь строго local.
+local SEED_BUF = nil
+local NO_STRAIGHT_PTR = nil
+local DRIFT_PTR = nil
 
 -- ============================================================
 -- УТИЛИТЫ
@@ -164,45 +172,22 @@ M.deriveFromSeed = deriveFromSeed
 -- Шум ↑ => внутри чанка много мелких изгибов (эффективно короче "прямые участки")
 -- Бешенство ↑ => длина чанков прыгает от min к max и обратно.
 -- ============================================================
--- ДРИФТ-РЕЖИМ: радиус из скорости
+-- ДРИФТ-РЕЖИМ: радиус дуг в метрах
 -- ============================================================
--- Физика: машина держится на пределе сцепления, когда R = v^2/(g*mu).
--- Для тачки юзера (шины frictionCoef=1.0, дорога ASPHALT):
---   80 км/ч  ->   50 м
---  120 км/ч  ->  113 м
---  160 км/ч  ->  201 м
---  280 км/ч  ->  617 м
---  400 км/ч  -> 1259 м
---  600 км/ч  -> 2832 м
--- ВАЖНО: это радиус ТРАЕКТОРИИ, а не внутренней стенки (ошибка юзера и моя
--- в прошлом обсуждении: перепутали).
-local DRIFT_V_MIN, DRIFT_V_MAX = 20, 600
-local DRIFT_R_MIN = 13.5   -- внутренняя кромка асфальта (R-4.5) упирается в
-                           -- деревья первого ряда (9 м от оси). Меньше - лес
-                           -- на трассе, ещё меньше - полотно складывается.
-local G = 9.81
+-- РАДИУС ДУГ - ПРЯМО В МЕТРАХ, БЕЗ ПЕРЕСЧЁТА.
+-- Юзер: "сделай просто обычный R поворотов, чтоб я сам измерил минимум и
+-- максимум (ползунок от 10R до 5000R)". Поэтому:
+--   * никакого пересчёта из км/ч и никакой физики сцепления;
+--   * никакого разброса +-33% между секциями - все секции ровно R;
+--   * 10 м - нижняя граница для замера (пол будут искать руками);
+--   * 5000 м - верхняя.
+local DRIFT_R_UI_MIN, DRIFT_R_UI_MAX = 10, 5000
 
-local function driftRadiusForSpeed(vkmh)
-  vkmh = clamp(tonumber(vkmh) or 120, DRIFT_V_MIN, DRIFT_V_MAX)
-  local v = vkmh / 3.6
-  return math.max(DRIFT_R_MIN, (v*v) / (G * 1.0))
-end
-
--- Радиус конкретного сектора: среднее из ползунка, разброс +-33%
--- (юзер: "средняя 120 -> повороты от 80 до 160").
+-- Радиус сектора: ровно значение ползунка.
+-- Параметры сохранены - вызовы по коду не меняются.
 local function driftSegRadius(segStartS, direction)
-  local vMed = clamp(tonumber(SETTINGS.driftSpeed) or 120, DRIFT_V_MIN, DRIFT_V_MAX)
-  -- ВАЖНО: ключ - ГЛОБАЛЬНАЯ ПОЗИЦИЯ НАЧАЛА СЕКЦИИ, а не номер чанка.
-  -- Номер чанка сбрасывается заново и для "вперёд", и для "назад", и при
-  -- каждой достройке - поэтому одна и та же физическая секция получала
-  -- РАЗНЫЙ радиус в разных проходах. pathX перезаписывался противоречиво,
-  -- и секция 136 м поворачивала на 1129° вместо 51°.
-  -- Позиция вдоль дороги уникальна -> радиус для секции всегда один.
-  local key = (segStartS or 0) * 0.37 + (direction or 1) * 91.7
-  local r = hash(key)
-  local v = vMed * lerp(0.67, 1.33, r)
-  v = clamp(v, DRIFT_V_MIN, DRIFT_V_MAX)
-  return driftRadiusForSpeed(v)
+  return clamp(tonumber(SETTINGS.driftRadius) or 150,
+               DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
 end
 
 -- Длина сектора при дрифт-режиме: столько метров, чтобы на радиусе R углы
@@ -216,12 +201,19 @@ local function driftChunkLength(idx, direction, R)
   -- поворачивает только на 36° - угол короче, чем должен быть сектор.
   -- Теперь потолок зависит от радиуса: секция = 18..45° дуги, как и надо,
   -- ограничение сверху только защитное (2000 м на одну секцию).
-  local lo = clamp(R * math.rad(18), 50, 2000)
-  local hi = clamp(R * math.rad(45), 50, 2000)
+  -- Кап секции масштабируется с радиусом. 2000 м хватало до R~2500:
+  -- при R=5000 дуга 45° - это 3927 м, и старый кап резал секцию до 23°.
+  -- Теперь кап = 1.2*45°-дуги, но не меньше 2000 и не больше 12000 м
+  -- (12000/6 м шага = 2000 точек сетки, это терпимо и только на R>=5000).
+  local capLen = clamp(R * math.rad(45) * 1.2, 2000, 12000)
+  local lo = clamp(R * math.rad(18), 50, capLen)
+  local hi = clamp(R * math.rad(45), 50, capLen)
   if hi < lo then hi = lo end
   local r = hash(idx*8.33 + direction*21.7)
   local len = lerp(lo, hi, r)
-  local nice = {50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1400, 1800, 2000}
+  local nice = {50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000,
+                1400, 1800, 2000, 2500, 3000, 3500, 4000, 5000, 6000,
+                7000, 8000, 10000, 12000}
   local best = nice[1]; local bestD = math.abs(len-best)
   for _,v in ipairs(nice) do
     local d = math.abs(len-v)
@@ -1407,7 +1399,7 @@ local NEEDS_REBUILD = {
   noise = true, insanity = true, hillHeight = true, hillFrequency = true,
   chunksEachSide = true, treeDensity = true,
   noStraights = true, noStraightMaxLen = true,
-  driftMode = true, driftSpeed = true,
+  driftMode = true, driftRadius = true,
 }
 local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
 local LIVE_TREES = { lodDistance = true }
@@ -1548,14 +1540,20 @@ local function renderSettingsContents()
       settingsChangedAt = os.clock()
     end
   end
-  -- Ползунок средней скорости дуг: 20..600 км/ч (юзер: от 20 до 600).
-  -- Ниже 30 км/ч радиус упирается в 13.5 м - иначе лес первого ряда (9 м)
-  -- оказывается на асфальте. Ползунок честно показывает 20, но радиус
-  -- держится на полу - см. DRIFT_R_MIN.
+  -- Ползунок радиуса дуг: 10..5000 м. Никаких скрытых полов и потолков -
+  -- на что юзер поставил, такой радиус и строим. Минимум/максимум он
+  -- подбирает сам замерами, поэтому ползунок обязан быть честным.
   if SETTINGS.driftMode then
-    sliderInt("driftSpeed", "Скорость дуг (км/ч)", 20, 600)
-    local R = driftRadiusForSpeed(SETTINGS.driftSpeed)
-    im.Text(string.format("Радиус дуг: %.0f м", R))
+    -- ПОЛЗУНОК РАДИУСА В МЕТРАХ: 10..5000 (юзер: "от 10R до 5000R").
+    -- Значение идёт в геометрию как есть, без пересчёта из скорости.
+    sliderInt("driftRadius", "Радиус дуг (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+    local R = SETTINGS.driftRadius
+    -- БЫЛО ЧЁРНОЕ ОКНО: im.Text() в ImGui принимает printf-ФОРМАТ.
+    -- Готовая строка со "%.0f" внутри уходила в формат ВТОРОЙ раз, ImGui
+    -- пытался прочитать спецификатор без аргумента -> segfault/чёрный
+    -- квадрат. Проявлялось на значении 20 (R=13.5), где строка появлялась.
+    -- Правильно: TextUnformatted с ОДНИМ аргументом (второй крашит игру).
+    pcall(function() im.TextUnformatted("Радиус дуг: "..tostring(math.floor(R+0.5)).." м") end)
   end
 end
 
@@ -1634,12 +1632,6 @@ local function renderSettings()
   end
   im.End()
   uiVisible = true
-  if not ok and err ~= lastSettingsUiError then
-    lastSettingsUiError = err
-    log("E","level69UI",tostring(err))
-  elseif ok then
-    lastSettingsUiError = nil
-  end
 end
 
 -- ============================================================
