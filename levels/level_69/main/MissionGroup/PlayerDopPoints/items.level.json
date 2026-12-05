@@ -1,1 +1,1 @@
-{"name":"spawn_default","class":"SpawnSphere","__parent":"PlayerDopPoints","position":[0,-8,15.05],"dataBlock":"SpawnSphereMarker","rotationMatrix":[1,0,0,0,1,0,0,0,1]}
+{"name":"spawn_default","class":"SpawnSphere","__parent":"PlayerDopPoints","position":[0,-8,15.05],"dataBlock":"SpawnSphereMarker","rotationMatrix":[-1,0,0,0,-1,0,0,0,1]}

@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.9"
+local MOD_VERSION = "0.5.0"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -611,8 +611,20 @@ local function meshForTrees(samples, side, density, idx)
   local mesh = newMesh("level69_tree")
   local frame = makeFrameFn(samples)
   local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW   -- 7.0
-  local spacerBase = lerp(6.0, 1.5, density/10)
-  local target = lerp(0.15, 1.0, density/10)
+  -- ПЛОТНОСТЬ ДЕРЕВЬЕВ.
+  -- Юзер: "то сколько деревьев на 10, столько должно быть на 5 (на базовом),
+  -- т.к ниже 8 (сейчас) это уже не лес". То есть базовая настройка 5 должна
+  -- давать МАКСИМАЛЬНУЮ густоту. Кривая: d<=5 -> минимум шага (густо),
+  -- d 5..10 растягивает шаг к редкому лесу (ползунок работает вверх).
+  local dNorm = clamp(density/5.0, 0, 2)         -- 5 -> 1.0, 10 -> 2.0
+  local spacerBase
+  if dNorm <= 1 then
+    spacerBase = 1.5                              -- 5 и ниже: максимально густо
+  else
+    spacerBase = lerp(1.5, 3.6, (dNorm-1))        -- 10: реже (для "просветов")
+  end
+  -- вероятность появления дерева в точке: на 5+ всегда 1.0 (плотно)
+  local target = (density >= 5) and 1.0 or lerp(0.3, 1.0, density/5)
   local lodDist = SETTINGS.lodDistance or 120
   local camS = SETTINGS._camS
 
@@ -1129,11 +1141,32 @@ local function renderSettingsContents()
   -- СИД: пустая строка = случайный при каждом заходе в мир.
   -- Вписал число — карта будет ровно эта (1 .. 2147483646).
   im.Text("СИД ТРАССЫ  (1 .. 2147483646)")
-  -- Поле ввода числа. Пусто = случайный сид при каждом заходе в мир.
-  -- Промахи стрелками +-1 / +-1000 не дают выйти за допустимые границы.
+  -- Юзер заметил: без поля ввода кнопки бесполезны. Делаем НАСТОЯЩЕЕ поле.
+  -- im.InputText в BeamNG принимает изменяемый буфер (im.ArrayChar), а не строку.
   local MINSEED, MAXSEED = 1, 2147483646
   local seedTxt = SETTINGS.seedFixed and tostring(SETTINGS.seedFixed) or ""
-  im.Text("Текущий: "..(seedTxt ~= "" and seedTxt or "случайный"))
+  im.Text("Текущий: "..(seedTxt ~= "" and seedTxt or ("случайный ("..tostring(SETTINGS.seed)..")")))
+
+  if not SEED_BUF then SEED_BUF = im.ArrayChar(24, "") end
+  im.Text("Сила ввода:")
+  im.SameLine()
+  local okIn = pcall(function()
+    local ffiOk, ffi = pcall(require, "ffi")
+    if not ffiOk then error("ffi недоступен") end
+    local changed = im.InputText("##seedfield", SEED_BUF, 24, 0, nil)
+    if changed then
+      local str = ffi.string(SEED_BUF)
+      local v = tonumber(str)
+      if v and v >= MINSEED and v <= MAXSEED then
+        SETTINGS.seedFixed = math.floor(v)
+      elseif str == "" then
+        SETTINGS.seedFixed = nil
+      end
+    end
+  end)
+  if not okIn then
+    im.Text("(поле недоступно, пользуйся кнопками)")
+  end
   if im.Button("Случ.") then
     SETTINGS.seedFixed = nil
     M.regenerate(math.random(MINSEED, MAXSEED))
@@ -1187,7 +1220,7 @@ end
 -- окно видимо (true), но СВЁРНУТО при первом показе
 local uiVisible = true
 local uiVisiblePtr = nil
-local uiSetCollapsed = false
+local uiForceCollapsed = true   -- свернуть при первом кадре после старта/пересборки
 function M.toggleUI()
   uiVisible = not uiVisible
   if uiVisiblePtr then pcall(function() uiVisiblePtr[0] = uiVisible end) end
@@ -1201,11 +1234,16 @@ local function renderSettings()
   if not uiVisiblePtr then uiVisiblePtr = im.BoolPtr(true) end
   if not uiVisiblePtr[0] then return end
 
-  if not uiSetCollapsed then
-    uiSetCollapsed = true
-    im.SetNextWindowCollapsed(true, im.Cond_FirstUseEver)
-  end
+  -- СВЁРНУТОЕ ОКНО.
+  -- Раньше стояло Cond_FirstUseEver и флаг сбрасывался один раз за сессию —
+  -- при повторном заходе ImGui помнит РАЗВЁРНУТОЕ состояние с прошлого раза,
+  -- поэтому окно снова открывалось раскрытым. Теперь сворачиваем явно
+  -- в первых кадрах и каждый раз, когда окно появляется заново.
   im.SetNextWindowSize(im.ImVec2(380, 520), im.Cond_FirstUseEver)
+  if uiForceCollapsed then
+    im.SetNextWindowCollapsed(true, im.Cond_Always)
+    uiForceCollapsed = false
+  end
   -- p_open = uiVisiblePtr: клик по крестику сам выставит [0]=false
   local open = im.Begin("level-69 — настройки", uiVisiblePtr, im.WindowFlags_AlwaysAutoResize)
   if open then
@@ -1264,25 +1302,50 @@ function M.onExtensionLoaded()
 end
 
 function M.setupEnvironment()
-  -- время суток и туман — попытка через scenetree
-  local tod = scenetree.findObject("tod")
-  if tod then
-    -- ВАЖНО: BeamNG считает время от ПОЛУДНЯ, а не от полуночи!
-    --   0.00 = 12:00 (полдень), 0.25 = 18:00, 0.50 = 00:00, 0.75 = 06:00
-    -- Раньше здесь было timeOfDay/24 — наивная формула от полуночи, поэтому
-    -- ползунок "Время суток" и файл уровня давали НЕ то время, что задумано
-    -- (юзер видел 16:21 при "19:00" в конфиге).
-    local t = ((SETTINGS.timeOfDay - 12.0) / 24.0) % 1.0
-    tod.startTime = t
-    tod.time = t
+  -- ВРЕМЯ СУТОК.
+  -- BeamNG считает от ПОЛУДНЯ: 0.00=12:00, 0.25=18:00, 0.50=00:00, 0.75=06:00.
+  -- Правильный путь — core_environment.setTimeOfDay, а не запись в поле:
+  -- только так значение применяется сразу и видно в меню паузы.
+  local t = ((SETTINGS.timeOfDay - 12.0) / 24.0) % 1.0
+
+  local okEnv = pcall(function()
+    local env = rawget(_G, "core_environment")
+    if env and env.setTimeOfDay then env.setTimeOfDay({ time = t }) end
+  end)
+  if not okEnv then
+    local tod = scenetree.findObject("tod")
+    if tod then
+      pcall(function()
+        tod:setField("startTime", 0, tostring(t))
+        tod:setField("time", 0, tostring(t))
+      end)
+    end
   end
-  local li = scenetree.findObject("theLevelInfo")
-  if li then
-    -- видимость из ползунка: exp2-туман, при котором объекты за N метров
-    -- почти полностью растворяются: density ≈ 1.8/N
-    local vis = math.max(SETTINGS.fogVisibility, 50)
-    li.fogDensity = 1.8/vis
-    li.visibleDistance = math.max(vis*3, 1500)
+
+  -- ТУМАН.
+  -- Главная ошибка прошлых версий: писали li.fogDensity напрямую. BeamNG
+  -- держит значения в полях объекта и ПЕРЕПРИМЕНЯЕТ их только при загрузке
+  -- уровня, поэтому туман менялся лишь после перезахода в карту.
+  -- Правильно: core_environment.setFogDensity (он делает setField + postApply).
+  local vis = math.max(SETTINGS.fogVisibility, 50)
+  local density = 1.8 / vis
+
+  local okFog = pcall(function()
+    local env = rawget(_G, "core_environment")
+    if env and env.setFogDensity then env.setFogDensity(density) end
+  end)
+
+  if not okFog then
+    -- запасной путь: записать поле и вызвать postApply, иначе изменения
+    -- не долетают до рендера
+    local li = scenetree.findObject("theLevelInfo")
+    if li then
+      pcall(function()
+        li:setField("fogDensity", 0, tostring(density))
+        li:setField("visibleDistance", 0, tostring(math.max(vis*3, 1500)))
+        if li.postApply then li:postApply() end
+      end)
+    end
   end
 end
 
@@ -1318,6 +1381,7 @@ function M.start()
     log("I","level69","new seed: "..tostring(SETTINGS.seed))
   end
 
+  uiForceCollapsed = true     -- новый заход в мир -> окно снова свёрнуто
   M.setupEnvironment()
   rebuild()
   local n = 0; for _ in pairs(chunks) do n = n + 1 end
@@ -1342,9 +1406,10 @@ local function placeVehicleOnRoad()
   if not veh then return false end
   -- ставим на s=0 — начало новой трассы (спавн уровня)
   local x, y, z = 0, -8, ROAD_BASE_Z + 0.05
+  -- Разворот на 180° вокруг Z: машина смотрит по дороге (+Y),
+  -- а у машины перёд в BeamNG — это -Y (кватернион: 0,0,1,0 = поворот на 180°)
   local ok = pcall(function()
-    -- сброс машины в точку; BeamNG предпочитает setClusterPosRelRot
-    veh:setClusterPosRelRot(-1, vec3(x, y, z), 0, 0, 0, 1)
+    veh:setClusterPosRelRot(-1, vec3(x, y, z), 0, 0, 1, 0)
   end)
   if not ok then
     pcall(function() veh:setPosition(vec3(x, y, z)) end)
@@ -1356,11 +1421,35 @@ local function placeVehicleOnRoad()
   return true
 end
 
+-- Клавиша R (действие level69_new_route из actions/level69.json).
+-- ВАЖНО: при откате на 0.4.6 эта функция ПОТЕРЯЛАСЬ, а action-файл её вызывает
+-- через `extensions.level69.regenerateByKey and ...` -> условие ложно, ничего
+-- не происходит. Именно поэтому R "не работал".
+local rKeyCooldown = 0
+function M.regenerateByKey()
+  local now = os.clock()
+  if now - rKeyCooldown < 1.0 then return end
+  rKeyCooldown = now
+  M.regenerate()          -- без аргумента = всегда новый случайный сид
+end
+
 function M.regenerate(seed)
-  if type(seed) == "number" then SETTINGS.seed = math.floor(seed) end
+  -- ВАЖНО: R ДОЛЖЕН ДАВАТЬ НОВУЮ ТРАССУ.
+  -- Раньше regenerateByKey() передавал math.random(), но если сид уже был
+  -- одинаковым после перезапуска (math.randomseed не вызывался), R строил
+  -- ТУ ЖЕ самую карту. Плюс при seedFixed сид вообще не менялся.
+  if type(seed) == "number" then
+    SETTINGS.seed = math.floor(seed)
+    SETTINGS.seedFixed = nil          -- R всегда сбрасывает фиксацию
+  else
+    -- без аргумента: новый случайный сид
+    math.randomseed((os.time and os.time() or 0) + math.floor((os.clock() or 0)*1000000))
+    SETTINGS.seed = math.random(1, 2147483646)
+    SETTINGS.seedFixed = nil
+  end
+  log("I","level69","regenerate -> seed="..tostring(SETTINGS.seed))
   if active then
     rebuild()
-    -- после пересборки машина оказывается над пустотой -> ставим её на новую дорогу
     placeVehicleOnRoad()
   end
 end
