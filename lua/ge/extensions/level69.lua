@@ -196,7 +196,7 @@ local cursorF = nil                    -- вперёд: s = 0,1,2,...
 local cursorB = nil                    -- назад:  собственный курс, смотрит в -y
 
 local function newCursor(heading)
-  return {x=0, y=0, z=40, heading=heading, grade=0, s=0}
+  return {x=0, y=0, z=1.5, heading=heading, grade=0, s=0}
 end
 
 -- Кривизна (рад/м) на текущем участке. turnType: 0 прямо, 1 лево, 2 право, 3 S, 4 шпилька
@@ -242,7 +242,7 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   -- высота: два шума
   local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
   local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
-  local desiredZ = 40
+  local desiredZ = 1.5
     + amp*smoothNoise(cursor.s, freqScale, 3)
     + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7)
 
@@ -633,7 +633,7 @@ local function rebuild()
   pathMin, pathMax = 0, 0
   cursorF = newCursor(0)
   cursorB = newCursor(math.pi)
-  pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,40,0,0
+  pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,1.5,0,0
   active = true
 
   local half = SETTINGS.spawnHalfLength
