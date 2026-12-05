@@ -1,142 +1,204 @@
 {
-  "level69_road": {
-    "name": "level69_road",
-    "mapTo": "level69_road",
-    "class": "Material",
-    "Stages": [
-      {
-        "ambientOcclusionMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_ao.png",
-        "ambientOcclusionMapUseUV": 1,
-        "baseColorFactor": [0.822443008, 0.822443008, 0.822443008, 1],
-        "baseColorMap": "/levels/level_69/art/world/pbrtex/road_basecolor.png",
-        "detailBaseColorMapStrength": 0.5,
-        "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_b.png",
-        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_nm.png",
-        "normalMapUseUV": 1,
-        "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png",
-        "roughnessMapUseUV": 1
-      },
-      {
-        "baseColorFactor": [0.816716015, 0.816716015, 0.816716015, 1],
-        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_nm.png",
-        "normalMapUseUV": 1,
-        "opacityFactor": 0.5,
-        "opacityMap": "/levels/level_69/art/world/masks/road_mask.png",
-        "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png"
-      },
-      { }, { }
+ "level69_road": {
+  "name": "level69_road",
+  "mapTo": "level69_road",
+  "class": "Material",
+  "Stages": [
+   {
+    "ambientOcclusionMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_ao.png",
+    "ambientOcclusionMapUseUV": 1,
+    "baseColorFactor": [
+     0.822443008,
+     0.822443008,
+     0.822443008,
+     1
     ],
-    "activeLayers": 2,
-    "groundType": "ASPHALT",
-    "translucentBlendOp": "None",
-    "version": 1.5
+    "baseColorMap": "/levels/level_69/art/world/pbrtex/road_basecolor.png",
+    "detailBaseColorMapStrength": 0.5,
+    "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_b.png",
+    "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_nm.png",
+    "normalMapUseUV": 1,
+    "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png",
+    "roughnessMapUseUV": 1
+   },
+   {
+    "baseColorFactor": [
+     0.816716015,
+     0.816716015,
+     0.816716015,
+     1
+    ],
+    "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_nm.png",
+    "normalMapUseUV": 1,
+    "opacityFactor": 0.5,
+    "opacityMap": "/levels/level_69/art/world/masks/road_mask.png",
+    "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png"
+   },
+   {},
+   {}
+  ],
+  "activeLayers": 2,
+  "groundType": "ASPHALT",
+  "translucentBlendOp": "None",
+  "version": 1.5
+ },
+ "level69_edge": {
+  "name": "level69_edge",
+  "mapTo": "level69_edge",
+  "class": "Material",
+  "Stages": [
+   {
+    "baseColorFactor": [
+     0.458241999,
+     0.524605989,
+     0.362349004,
+     1
+    ],
+    "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
+    "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
+    "detailMapUseUV": 1,
+    "detailNormalMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_holes_nm.png",
+    "detailNormalMapStrength": 0.25,
+    "detailScale": [
+     0.100000001,
+     0.100000001
+    ],
+    "diffuseMapUseUV": 1,
+    "normalDetailMapUseUV": 1,
+    "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_nm.png",
+    "normalMapStrength": 0.25,
+    "normalMapUseUV": 1,
+    "opacityMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_ao.png",
+    "roughnessMapUseUV": 1
+   },
+   {
+    "ambientOcclusionMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_ao.png",
+    "ambientOcclusionMapUseUV": 1,
+    "baseColorFactor": [
+     0.444418997,
+     0.417032987,
+     0.365509003,
+     1
+    ],
+    "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_b.png",
+    "detailBaseColorMapStrength": 0.5,
+    "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_gravel_b.png",
+    "detailMapUseUV": 1,
+    "diffuseMapUseUV": 1,
+    "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_gravel_nm.png",
+    "normalMapUseUV": 1,
+    "opacityMap": "/levels/level_69/art/world/masks/edge_mask_0.png",
+    "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png",
+    "roughnessMapUseUV": 1
+   },
+   {}
+  ],
+  "activeLayers": 2,
+  "groundType": "GRASS",
+  "translucentBlendOp": "None",
+  "version": 1.5
+ },
+ "level69_terrain": {
+  "name": "level69_terrain",
+  "mapTo": "level69_terrain",
+  "class": "Material",
+  "Stages": [
+   {
+    "baseColorFactor": [
+     0.458241999,
+     0.524605989,
+     0.362349004,
+     1
+    ],
+    "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
+    "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
+    "detailMapUseUV": 1,
+    "detailNormalMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_holes_nm.png",
+    "detailNormalMapStrength": 0.25,
+    "detailScale": [
+     0.100000001,
+     0.100000001
+    ],
+    "diffuseMapUseUV": 1,
+    "normalDetailMapUseUV": 1,
+    "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_nm.png",
+    "normalMapStrength": 0.25,
+    "normalMapUseUV": 1,
+    "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_r.png",
+    "roughnessMapUseUV": 1
+   },
+   {},
+   {},
+   {}
+  ],
+  "groundType": "GRASS",
+  "translucentBlendOp": "None",
+  "version": 1.5
+ },
+ "level69_tree": {
+  "name": "level69_tree",
+  "mapTo": "level69_tree",
+  "class": "Material",
+  "Stages": [
+   {
+    "colorMap": "/levels/level_69/art/world/pbrtex/tree0_bc1.png",
+    "opacityMap": "/levels/level_69/art/world/pbrtex/tree0_o.png",
+    "baseColorFactor": [
+     0.72,
+     0.78,
+     0.72,
+     1
+    ]
+   },
+   {},
+   {},
+   {}
+  ],
+  "alphaRef": 120,
+  "alphaTest": true,
+  "doubleSided": true,
+  "groundType": "WOOD",
+  "translucentBlendOp": "None",
+  "version": 1.5,
+  "collision": false,
+  "collisionSurface": {
+   "fx": "",
+   "sound": "",
+   "soundVelocity": 0
   },
-  "level69_edge": {
-    "name": "level69_edge",
-    "mapTo": "level69_edge",
-    "class": "Material",
-    "Stages": [
-      {
-        "baseColorFactor": [0.458241999, 0.524605989, 0.362349004, 1],
-        "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
-        "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
-        "detailMapUseUV": 1,
-        "detailNormalMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_holes_nm.png",
-        "detailNormalMapStrength": 0.25,
-        "detailScale": [0.100000001, 0.100000001],
-        "diffuseMapUseUV": 1,
-        "normalDetailMapUseUV": 1,
-        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_nm.png",
-        "normalMapStrength": 0.25,
-        "normalMapUseUV": 1,
-        "opacityMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_ao.png",
-        "roughnessMapUseUV": 1
-      },
-      {
-        "ambientOcclusionMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_ao.png",
-        "ambientOcclusionMapUseUV": 1,
-        "baseColorFactor": [0.444418997, 0.417032987, 0.365509003, 1],
-        "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_b.png",
-        "detailBaseColorMapStrength": 0.5,
-        "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_gravel_b.png",
-        "detailMapUseUV": 1,
-        "diffuseMapUseUV": 1,
-        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_gravel_nm.png",
-        "normalMapUseUV": 1,
-        "opacityMap": "/levels/level_69/art/world/masks/edge_mask_0.png",
-        "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_asphalt_r.png",
-        "roughnessMapUseUV": 1
-      },
-      { }
-    ],
-    "activeLayers": 2,
-    "groundType": "GRASS",
-    "translucentBlendOp": "None",
-    "version": 1.5
+  "collisionGroundModel": ""
+ },
+ "level69_treewall": {
+  "name": "level69_treewall",
+  "mapTo": "level69_treewall",
+  "class": "Material",
+  "Stages": [
+   {
+    "colorMap": "/levels/level_69/art/world/pbrtex/treewall_bc1.png",
+    "opacityMap": "/levels/level_69/art/world/pbrtex/treewall_o.png",
+    "baseColorFactor": [
+     0.6,
+     0.66,
+     0.6,
+     1
+    ]
+   },
+   {},
+   {},
+   {}
+  ],
+  "alphaRef": 116,
+  "alphaTest": true,
+  "doubleSided": true,
+  "groundType": "WOOD",
+  "translucentBlendOp": "None",
+  "version": 1.5,
+  "collision": false,
+  "collisionSurface": {
+   "fx": "",
+   "sound": "",
+   "soundVelocity": 0
   },
-  "level69_terrain": {
-    "name": "level69_terrain",
-    "mapTo": "level69_terrain",
-    "class": "Material",
-    "Stages": [
-      {
-        "baseColorFactor": [0.458241999, 0.524605989, 0.362349004, 1],
-        "baseColorMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
-        "detailMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_grass_b.png",
-        "detailMapUseUV": 1,
-        "detailNormalMap": "/levels/level_69/art/world/pbrtex_terrain/t_macro_holes_nm.png",
-        "detailNormalMapStrength": 0.25,
-        "detailScale": [0.100000001, 0.100000001],
-        "diffuseMapUseUV": 1,
-        "normalDetailMapUseUV": 1,
-        "normalMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_nm.png",
-        "normalMapStrength": 0.25,
-        "normalMapUseUV": 1,
-        "roughnessMap": "/levels/level_69/art/world/pbrtex_terrain/t_grass1_r.png",
-        "roughnessMapUseUV": 1
-      },
-      { }, { }, { }
-    ],
-    "groundType": "GRASS",
-    "translucentBlendOp": "None",
-    "version": 1.5
-  },
-  "level69_tree": {
-    "name": "level69_tree",
-    "mapTo": "level69_tree",
-    "class": "Material",
-    "Stages": [
-      {
-        "colorMap": "/levels/level_69/art/world/pbrtex/tree0_bc1.png",
-        "opacityMap": "/levels/level_69/art/world/pbrtex/tree0_o.png",
-        "baseColorFactor": [0.72, 0.78, 0.72, 1]
-      },
-      { }, { }, { }
-    ],
-    "alphaRef": 120,
-    "alphaTest": true,
-    "doubleSided": true,
-    "groundType": "WOOD",
-    "translucentBlendOp": "None",
-    "version": 1.5
-  },
-  "level69_treewall": {
-    "name": "level69_treewall",
-    "mapTo": "level69_treewall",
-    "class": "Material",
-    "Stages": [
-      {
-        "colorMap": "/levels/level_69/art/world/pbrtex/treewall_bc1.png",
-        "opacityMap": "/levels/level_69/art/world/pbrtex/treewall_o.png",
-        "baseColorFactor": [0.6, 0.66, 0.6, 1]
-      },
-      { }, { }, { }
-    ],
-    "alphaRef": 116,
-    "alphaTest": true,
-    "doubleSided": true,
-    "groundType": "WOOD",
-    "translucentBlendOp": "None",
-    "version": 1.5
-  }
+  "collisionGroundModel": ""
+ }
 }

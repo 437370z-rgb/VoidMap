@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.4"
+local MOD_VERSION = "0.4.5"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -360,31 +360,20 @@ local function offsetPoint(p, right, up, off, lift)
   }
 end
 
--- ПРОФИЛЬ ДОРОГИ 1:1 КАК В POTATO FOREST (замерено из их .dae):
---   асфальт  4.5 + 4.5 м  (центр чуть выше краёв — "корона")
---   обочина  2.2 м с уклоном вниз ~0.6 м (гравий/трава)
---   откос    ещё ~9 м вниз-наружу, трава
--- Все три полосы идут одним профилем с обеих сторон — дорога симметрична.
--- У Potato Forest НЕТ откоса: земля плоская, есть только бордюр как склон.
--- Асфальт 9 м -> бордюр/обочина 2.2 м с падением 0.30 -> ПЛОСКАЯ трава.
+-- ПРОФИЛЬ ДОРОГИ (по Potato Forest, но с полноценной обочиной):
+--   асфальт  4.5 + 4.5 = 9 м, корона 6 см
+--   обочина  2.5 м с падением 0.30 м  (машина может встать целиком)
+--   трава    плоская 20 м до стены леса
 local PROFILE = {
-  asphaltHalf = 4.5,
-  shoulderW   = 2.2,
-  shoulderDrop= 0.30,
-  crownRise   = 0.06,   -- центр выше края на 6 см
-  flatGrassW  = 22.0,   -- плоская трава до леса
+  asphaltHalf  = 4.5,
+  shoulderW    = 2.5,     -- по ТЗ: 2.5 м с каждой стороны
+  shoulderDrop = 0.30,
+  crownRise    = 0.06,
+  flatGrassW   = 20.0,
 }
 
--- Построить ленту по профилю. offsets[i] = {off, dz, u}
---
--- Гарантия видимости: после добавления треугольника проверяем ФАКТИЧЕСКУЮ
--- нормаль (векторное произведение в мировых координатах) и переворачиваем
--- порядок вершин, если она смотрит вниз. Так лента видна при любом
--- направлении пути — и вперёд (heading≈0), и назад (heading≈pi).
+-- Правильный winding: в BeamNG лицевая сторона — CW при взгляде СВЕРХУ (nz<0).
 local function triUp(mesh, a, b, c)
-  -- BeamNG: лицевая сторона — CW при взгляде СВЕРХУ, т.е. nz < 0.
-  -- (эталон BeamNG.Earth: for a=(i,j), b=(i+1,j), c=(i,j+1) use (a,c,b))
-  -- Если nz > 0 — треугольник смотрит ВНИЗ, его нужно перевернуть.
   local va, vb, vc = mesh.verts[a+1], mesh.verts[b+1], mesh.verts[c+1]
   local ux, uy = vb.x-va.x, vb.y-va.y
   local vx, vy = vc.x-va.x, vc.y-va.y
@@ -400,13 +389,10 @@ local function triUp(mesh, a, b, c)
   end
 end
 
-local function buildRibbon(samples, offsets, material)
-  local mesh = newMesh(material)
-  local rows = {}
-
-  -- Мировой фрейм: тангент из соседних точек, right = (ty, -tx), up с учётом уклона.
-  -- ЭТО убирает зеркалирование: передний и задний путь строятся одинаково.
-  local function worldFrame(i)
+-- Единый мировой фрейм сечения: тангент из соседних точек, right = (ty,-tx).
+-- Не зависит от heading, поэтому вперёд и назад строятся одинаково.
+local function makeFrameFn(samples)
+  return function(i)
     local a = samples[math.max(1, i-1)]
     local b = samples[math.min(#samples, i+1)]
     local tx, ty = b.x - a.x, b.y - a.y
@@ -419,24 +405,42 @@ local function buildRibbon(samples, offsets, material)
     local ul = math.sqrt(ux*ux + uy*uy + uz*uz)
     return {x=rx, y=ry, z=0}, {x=ux/ul, y=uy/ul, z=uz/ul}
   end
+end
 
+-- Лента по профилю. uMode:
+--   "strip"    — U идёт ПОПЕРЁК (0..1 по ширине профиля)
+--   "along"    — U вдоль дороги (тайлы), V поперёк
+local function buildRibbon(samples, offsets, material, uMode)
+  local mesh = newMesh(material)
+  local frame = makeFrameFn(samples)
+  local rows = {}
   for i, p in ipairs(samples) do
-    local right, up = worldFrame(i)
+    local right, up = frame(i)
     local pts = {}
     for j, o in ipairs(offsets) do
       pts[j] = offsetPoint(p, right, up, o.off, o.dz)
     end
     rows[i] = { pts = pts, n = up, s = p.s }
   end
-
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
     for j = 1, #offsets-1 do
-      local u0, u1 = offsets[j].u, offsets[j+1].u
-      local i0 = addVertex(mesh, A.pts[j],   u0, A.s/12, A.n)
-      local i1 = addVertex(mesh, A.pts[j+1], u1, A.s/12, A.n)
-      local i2 = addVertex(mesh, B.pts[j+1], u1, B.s/12, B.n)
-      local i3 = addVertex(mesh, B.pts[j],   u0, B.s/12, B.n)
+      local i0, i1, i2, i3
+      if uMode == "along" then
+        -- U вдоль дороги, V поперёк (для масок, у которых переход по вертикали картинки)
+        local uA, uB = A.s/9.7, B.s/9.7
+        local v0, v1 = offsets[j].u, offsets[j+1].u
+        i0 = addVertex(mesh, A.pts[j],   uA, v0, A.n)
+        i1 = addVertex(mesh, A.pts[j+1], uA, v1, A.n)
+        i2 = addVertex(mesh, B.pts[j+1], uB, v1, B.n)
+        i3 = addVertex(mesh, B.pts[j],   uB, v0, B.n)
+      else
+        local u0, u1 = offsets[j].u, offsets[j+1].u
+        i0 = addVertex(mesh, A.pts[j],   u0, A.s/10, A.n)
+        i1 = addVertex(mesh, A.pts[j+1], u1, A.s/10, A.n)
+        i2 = addVertex(mesh, B.pts[j+1], u1, B.s/10, B.n)
+        i3 = addVertex(mesh, B.pts[j],   u0, B.s/10, B.n)
+      end
       triUp(mesh, i0, i2, i1)
       triUp(mesh, i0, i3, i2)
     end
@@ -444,166 +448,144 @@ local function buildRibbon(samples, offsets, material)
   return mesh
 end
 
--- АСФАЛЬТ: 9 м, корона 6 см, UV поперёк 0..1 (текстура road_basecolor)
+-- АСФАЛЬТ: 9 м, корона 6 см, UV поперёк (текстура road_basecolor)
 local function meshForRoad(samples, material)
   local h = PROFILE.asphaltHalf
   local offs = {}
-  -- 5 точек поперёк: -4.5, -2.25, 0, 2.25, 4.5
   for j = 0, 4 do
     local t = j/4
     local off = -h + 2*h*t
     local dz = PROFILE.crownRise * (1 - math.abs(t*2-1))
     offs[#offs+1] = { off = off, dz = dz, u = t }
   end
-  return buildRibbon(samples, offs, material)
+  return buildRibbon(samples, offs, material, "strip")
 end
 
--- ОБОЧИНА: от края асфальта наружу 2.2 м, вниз 0.30 м (материал с edge-маской)
+-- ОБОЧИНА: 2.5 м, падение 0.30 м.
+-- 1:1 ПО ЭТАЛОНУ PF (Road_Edge из potato.dae, замерено по 14 904 вершинам):
+--   V идёт ПОПЕРЁК: V=0.01 у асфальта (земля/гравий, чёрная зона маски)
+--                    V=1.0 у травы (белая зона)
+--   U идёт ВДОЛЬ дороги тайлами ~9.7 м (маска повторяется, не растягивается)
 local function meshForShoulder(samples, side, material)
   local h = PROFILE.asphaltHalf
+  local w = PROFILE.shoulderW
   local offs = {
-    { off = side*h,                     dz = 0.0,                  u = 0.0 },
-    { off = side*(h + PROFILE.shoulderW*0.5), dz = -PROFILE.shoulderDrop*0.5, u = 0.5 },
-    { off = side*(h + PROFILE.shoulderW),     dz = -PROFILE.shoulderDrop,     u = 1.0 },
+    { off = side*h,           dz = 0.0,                      u = 0.01 },  -- у асфальта: земля
+    { off = side*(h + w*0.5), dz = -PROFILE.shoulderDrop*0.5, u = 0.50 },
+    { off = side*(h + w),     dz = -PROFILE.shoulderDrop,      u = 1.00 },  -- наружу: трава
   }
-  return buildRibbon(samples, offs, material)
+  -- uMode="along": U = s/tile, V = offsets[].u  (та же раскладка, что в PF)
+  return buildRibbon(samples, offs, material, "along")
 end
 
--- ПЛОСКАЯ ТРАВА: от обочины 22 м ровно, потом далеко за лесом "юбка" вниз
--- (нужна только чтобы не было видно край мира сквозь туман)
+-- ПЛОСКАЯ ТРАВА: 20 м, потом "юбка" вниз далеко за лесом
 local function meshForGrass(samples, side, material)
   local h = PROFILE.asphaltHalf
   local o0 = h + PROFILE.shoulderW
   local offs = {
-    { off = side*o0,                                        dz = -PROFILE.shoulderDrop, u = 0.0 },
-    { off = side*(o0 + PROFILE.flatGrassW*0.5),             dz = -PROFILE.shoulderDrop, u = 0.5 },
-    { off = side*(o0 + PROFILE.flatGrassW),                 dz = -PROFILE.shoulderDrop, u = 1.0 },
-    { off = side*(o0 + PROFILE.flatGrassW + 25),            dz = -PROFILE.shoulderDrop - 8, u = 1.5 },
+    { off = side*o0,                             dz = -PROFILE.shoulderDrop, u = 0.0 },
+    { off = side*(o0 + PROFILE.flatGrassW*0.5),  dz = -PROFILE.shoulderDrop, u = 0.5 },
+    { off = side*(o0 + PROFILE.flatGrassW),      dz = -PROFILE.shoulderDrop, u = 1.0 },
+    { off = side*(o0 + PROFILE.flatGrassW + 25), dz = -PROFILE.shoulderDrop - 8, u = 1.5 },
   }
-  return buildRibbon(samples, offs, material)
+  return buildRibbon(samples, offs, material, "strip")
 end
 
--- ГЕОМЕТРИЯ ДЕРЕВА 1:1 ИЗ POTATO FOREST (вытащена из potato_flora.dae):
--- 4 треугольника "крестом", высота 23.22 м, UV на всю текстуру tree0.
--- Это НЕ конус — это их настоящий меш дерева.
+-- ДЕРЕВО POTATO FOREST — ЭТАЛОННАЯ ГЕОМЕТРИЯ (не тронута, 1:1 из DAE).
+-- Один PF-сорт: X-крест из ДВУХ плоскостей (4 треугольника), ширина 0.517H,
+-- высота эталона 21.94 м. Стойки строго вертикальны (отклонение 0.8%).
+-- Координаты нормированы: (x/H, y/H, z/H), база = центр X.
 local PF_TREE = {
-  H = 23.222,
+  H = 21.94,
   tris = {
-    { {p={-3.8549, 1.1998, 21.8648}, uv={1.0, 1.0}},
-      {p={7.0766, -1.6062, 0.3398}, uv={0.0, 0.0}},
-      {p={-3.7071, 1.2901, 0.0412}, uv={1.0, 0.0}} },
-    { {p={0.3851, 4.8098, 23.1963}, uv={1.0, 1.0}},
-      {p={-5.9213, -4.6249, 1.4501}, uv={0.0, 0.0}},
-      {p={0.4325, 4.6421, 1.3744}, uv={1.0, 0.0}} },
-    { {p={3.5641, 4.9306, 21.8289}, uv={0.0, 1.0}},
-      {p={3.4741, 5.0619, 0.0}, uv={0.0, 0.0}},
-      {p={-0.4856, -5.0619, 0.3792}, uv={1.0, 0.0}} },
-    { {p={1.851, -3.3653, 23.2219}, uv={0.0, 1.0}},
-      {p={2.0141, -3.3216, 1.3966}, uv={0.0, 0.0}},
-      {p={-7.0766, 3.6012, 1.4528}, uv={1.0, 0.0}} },
+    { {p={-0.28866, -0.08992, 0.99453}, uv={1, 1}},
+      {p={ 0.18529,  0.12870, 0.00546}, uv={0, 0}},
+      {p={-0.28652, -0.08226, 0.00000}, uv={1, 0}} },
+    { {p={-0.28866, -0.08992, 0.99453}, uv={1, 1}},
+      {p={ 0.18293,  0.12114, 1.00000}, uv={0, 1}},
+      {p={ 0.18529,  0.12870, 0.00546}, uv={0, 0}} },
+    { {p={-0.15190,  0.26297, 0.99554}, uv={0, 1}},
+      {p={ 0.03795, -0.22058, 0.00488}, uv={1, 0}},
+      {p={ 0.04541, -0.22291, 0.99950}, uv={1, 1}} },
+    { {p={-0.15190,  0.26297, 0.99554}, uv={0, 1}},
+      {p={-0.15918,  0.26511, 0.00088}, uv={0, 0}},
+      {p={ 0.03795, -0.22058, 0.00488}, uv={1, 0}} },
   },
 }
 
--- Построить одно дерево PF в точке base, масштаб scale, поворот yaw
-local function addPFTree(mesh, base, heading, scale, up)
-  scale = scale or 1.0
-  local ch, sh = math.cos(heading), math.sin(heading)
-  local upv = up or {x=0,y=0,z=1}
+-- Одно дерево: base (мир), yaw, ВЫСОТА в метрах. Стойки всегда вертикальны —
+-- XY поворачиваем только вокруг Z, высоту масштабируем отдельно.
+local function addPFTree(mesh, base, yaw, hgt, upv)
+  local sc = hgt / PF_TREE.H
+  local ch, sh = math.cos(yaw), math.sin(yaw)
   for _, t in ipairs(PF_TREE.tris) do
     local ids = {}
     for ci, corner in ipairs(t) do
-      local px, py, pz = corner.p[1]*scale, corner.p[2]*scale, corner.p[3]*scale
+      -- X/Y масштабируются по высоте (дерево остаётся пропорциональным)
+      local px, py = corner.p[1]*hgt, corner.p[2]*hgt
       local rx = px*ch - py*sh
       local ry = px*sh + py*ch
-      local wp = { x = base.x + rx, y = base.y + ry, z = base.z + pz }
-      -- ВАЖНО: в DAE верхушка имеет v=1, а BeamNG читает v=0 СВЕРХУ текстуры,
-      -- поэтому без инверсии дерево стоит вверх ногами ("плакучая" ель).
+      local wp = { x = base.x + rx, y = base.y + ry, z = base.z + corner.p[3]*hgt }
+      -- DAE: верх v=1; BeamNG рисует v=0 сверху -> флип
       ids[ci] = addVertex(mesh, wp, corner.uv[1], 1.0 - corner.uv[2], upv)
     end
     mesh.faces[#mesh.faces+1] = {v=ids[1],u=ids[1],n=ids[1]}
-    mesh.faces[#mesh.faces+1] = {v=ids[3],u=ids[3],n=ids[3]}
     mesh.faces[#mesh.faces+1] = {v=ids[2],u=ids[2],n=ids[2]}
+    mesh.faces[#mesh.faces+1] = {v=ids[3],u=ids[3],n=ids[3]}
   end
 end
 
 -- ДЕРЕВЬЯ С LOD:
---   близко (< lodDist)  — 3D-меш Potato Forest (4 треуг/дерево)
---   далеко (>= lodDist) — крест-билборд из 2 треуг
--- Плотность и дистанция переключения настраиваются в GUI.
+--   близко (< lodDistance) — настоящий PF-меш (4 tri)
+--   далеко — билборд-крест (4 tri)
+-- ПРАВИЛА:
+--   * от кромки асфальта (4.5 м) — трава минимум 3 м, деревья с 7.5 м
+--   * кромка кроны не залезает на обочину: радиус кроны ~0.2*h
+--   * чем ближе дерево к дороге, тем оно МЕНЬШЕ (5–14 м)
+--   * у стены — гиганты (15–30 м)
 local function meshForTrees(samples, side, density, idx)
   if density <= 0 then return nil end
   local mesh = newMesh("level69_tree")
-  local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW
-  -- в 4 раза гуще при базовой настройке (было 22..4.5)
-  local spacing = lerp(5.5, 1.2, density/10)
-  local target = lerp(0.0, 1.0, density/10)
+  local frame = makeFrameFn(samples)
+  local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW   -- 7.0
+  local spacerBase = lerp(6.0, 1.5, density/10)
+  local target = lerp(0.15, 1.0, density/10)
   local lodDist = SETTINGS.lodDistance or 120
-
-  local function groundDropFor(off)
-    -- земля плоская: после бордюра высота постоянная
-    return -PROFILE.shoulderDrop
-  end
+  local camS = SETTINGS._camS
 
   local s = samples[1].s
   local sEnd = samples[#samples].s
   while s < sEnd do
-    local r = hash(idx*97.3 + s*0.77 + side*13.1)
-    if r < target then
-      local p = nil
-      for i = 1, #samples-1 do
-        if s >= samples[i].s and s <= samples[i+1].s then
-          local t = (s - samples[i].s)/math.max(samples[i+1].s - samples[i].s, 0.001)
-          p = { x = lerp(samples[i].x, samples[i+1].x, t),
-                y = lerp(samples[i].y, samples[i+1].y, t),
-                z = lerp(samples[i].z, samples[i+1].z, t),
-                heading = samples[i].heading, grade = samples[i].grade or 0, s = s }
-          break
-        end
-      end
-      if p then
-        -- мировой тангент: так деревья с обеих сторон встают одинаково,
-        -- независимо от того, вперёд или назад идёт этот участок пути
-        local wi = 1
-        for k=1,#samples do if samples[k].s <= s then wi = k end end
-        local a = samples[math.max(1, wi-1)]
-        local b = samples[math.min(#samples, wi+1)]
-        local tx, ty = b.x-a.x, b.y-a.y
-        local tl = math.sqrt(tx*tx+ty*ty); if tl < 1e-6 then tx,ty,tl = 0,1,1 end
-        tx, ty = tx/tl, ty/tl
-        local right = {x=ty, y=-tx, z=0}
-        local up = {x=0, y=0, z=1}
-        local row = math.floor(hash(idx*3.3+s+side)*4)
-        local off = side*(treeline + 2.3 + row*6.5)
-        local gd = groundDropFor(off)
-        local base = offsetPoint(p, right, up, off, gd - 0.15)
-        -- высота 5..30 м (как в реальном лесу: подрост + великаны)
-        local hgt = 5.0 + hash(idx*5.1+s)*25.0
-        local scale = hgt / PF_TREE.H
+    if hash(idx*97.3 + s*0.77 + side*13.1) < target then
+      local wi = 1
+      for k = 1, #samples do if samples[k].s <= s then wi = k end end
+      local P = samples[wi]
+      local right, up = frame(wi)
 
-        -- расстояние от начала чанка (грубая оценка для выбора LOD)
-        local distFromCam = math.abs(s - (SETTINGS._camS or s))
-        if distFromCam < lodDist then
-          addPFTree(mesh, base, hash(idx*9.9+s)*6.2831, scale, up)
-        else
-          -- далёкий крест-билборд: 2 плоскости, 4 треуг... нет, 2 треуг
-          local w = hgt*0.42
-          for rot = 0, 1 do
-            local a = rot*math.pi*0.5
-            local dx, dy = math.cos(a), math.sin(a)
-            local n = {x=-dy*0.3, y=dx*0.3, z=1}
-            local b1 = {x=base.x - dx*w*0.5, y=base.y - dy*w*0.5, z=base.z}
-            local b2 = {x=base.x + dx*w*0.5, y=base.y + dy*w*0.5, z=base.z}
-            local i0 = addVertex(mesh, b1, 0, 1, n)
-            local i1 = addVertex(mesh, b2, 1, 1, n)
-            local i2 = addVertex(mesh, {x=b2.x, y=b2.y, z=base.z+hgt}, 1, 0, n)
-            local i3 = addVertex(mesh, {x=b1.x, y=b1.y, z=base.z+hgt}, 0, 0, n)
-            tri(mesh, i0, i2, i1)
-            tri(mesh, i0, i3, i2)
-          end
-        end
+      -- ряд 0..4: 10, 14, 18, 22, 26 м от оси (обочина кончается на 7.0)
+      local row = math.floor(hash(idx*3.3+s+side)*5)
+      local rowT = row/4
+      local dist = treeline + 3.0 + row*4.0
+      -- ТРЕБОВАНИЕ: ближе к дороге — мельче. Крона (0.16H) не должна
+      -- доставать до обочины: dist - 0.16*h >= treeline + 0.5
+      local maxH = (dist - treeline - 0.5) / 0.16
+      local hgt = lerp(5.0 + hash(idx*5.1+s)*9.0,     -- 5..14 у дороги
+                       15.0 + hash(idx*5.1+s)*15.0,   -- 15..30 у стены
+                       rowT)
+      if hgt > maxH then hgt = math.max(5.0, maxH) end
+      local off = side*dist
+
+      local base = offsetPoint(P, right, up, off, -PROFILE.shoulderDrop)
+      local yaw = hash(idx*9.9+s)*6.2831
+
+      local dist = camS and math.abs(s - camS) or 0
+      if dist < lodDist then
+        addPFTree(mesh, base, yaw, hgt, up)
+      else
+        addTreeBillboard(mesh, base, yaw, hgt, hgt*0.42, up)
       end
     end
-    s = s + spacing
+    s = s + spacerBase * (0.6 + hash(idx*13.7+s)*0.8)
   end
   if #mesh.verts == 0 then return nil end
   return mesh
@@ -621,48 +603,42 @@ local function samplePath(s0, s1)
   return out
 end
 
--- СТЕНА ЛЕСА (treewall): вертикальный занавес из текстуры TreeWall
--- UV: U вдоль дороги, V по высоте (V=0 вверху, V=1 внизу — текстура дерева
--- в альбомной ориентации, поэтому тянем по горизонтали вдоль дороги).
+-- СТЕНА ЛЕСА (treewall): вертикальный занавес.
+-- UV: U вдоль дороги (тайл 18 м), V по высоте.
+-- ВАЖНО: верх стены уходит ВЫШЕ текстуры (V слегка < 0), чтобы не было
+-- видно резкую горизонтальную линию — текстура сверху "растворяется".
 local function meshForTreeWall(samples, side)
   local mesh = newMesh("level69_treewall")
   local h = PROFILE.asphaltHalf
   local wallOff = h + PROFILE.shoulderW + PROFILE.flatGrassW - 2.0
-  local wallH = 23.0        -- видимая высота 20 м + 3 м под землю
-  local tileLen = 20.0      -- длина одного тайла текстуры вдоль дороги
+  local wallH = 20.0
+  local tileLen = 18.0
 
-  local function worldTangent(i)
+  local rows = {}
+  for i, p in ipairs(samples) do
     local a = samples[math.max(1, i-1)]
     local b = samples[math.min(#samples, i+1)]
     local tx, ty = b.x-a.x, b.y-a.y
     local l = math.sqrt(tx*tx+ty*ty); if l < 1e-6 then tx,ty,l = 0,1,1 end
     tx, ty = tx/l, ty/l
-    return {x=ty, y=-tx, z=0}
-  end
-
-  local rows = {}
-  for i, p in ipairs(samples) do
-    local right = worldTangent(i)
+    local rx, ry = ty, -tx
     local off = side*wallOff
     rows[i] = {
-      bx = p.x + right.x*off,
-      by = p.y + right.y*off,
-      bz = p.z - PROFILE.shoulderDrop - 3.0,  -- стена уходит ниже земли (нет щелей)
-      s  = p.s,
-      nx = -side*right.x, ny = -side*right.y,
+      bx = p.x + rx*off, by = p.y + ry*off,
+      bz = p.z - PROFILE.shoulderDrop - 3.0,
+      s = p.s,
+      nx = -side*rx, ny = -side*ry,
     }
   end
 
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
     local n = {x=A.nx, y=A.ny, z=0}
-    -- U идёт вдоль дороги (s/tileLen), V — по высоте: 0 вверху, 1 внизу
-    local uA = A.s/tileLen
-    local uB = B.s/tileLen
-    local a0 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz},         uA, 1.0, n)  -- низ
-    local a1 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz+wallH},   uA, 0.0, n)  -- верх
-    local b1 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz+wallH},   uB, 0.0, n)
-    local b0 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz},         uB, 1.0, n)
+    local uA, uB = A.s/tileLen, B.s/tileLen
+    local a0 = addVertex(mesh, {x=A.bx,y=A.by,z=A.bz},           uA, 1.00, n)
+    local a1 = addVertex(mesh, {x=A.bx,y=A.by,z=A.bz+wallH+10.0}, uA, 0.02, n)
+    local b1 = addVertex(mesh, {x=B.bx,y=B.by,z=B.bz+wallH+10.0}, uB, 0.02, n)
+    local b0 = addVertex(mesh, {x=B.bx,y=B.by,z=B.bz},           uB, 1.00, n)
     tri(mesh, a0, b1, a1)
     tri(mesh, a0, b0, b1)
   end
@@ -704,24 +680,29 @@ local function buildChunk(index, s0, s1)
   meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain")
   meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain")
 
-  -- СТЕНА ЛЕСА с двух сторон (закрывает горизонт)
-  if SETTINGS.treeWall ~= false then
-    local w1 = meshForTreeWall(samples, -1)
-    local w2 = meshForTreeWall(samples,  1)
-    if w1 then meshes[#meshes+1] = w1 end
-    if w2 then meshes[#meshes+1] = w2 end
-  end
-
-  -- деревья перед стеной
-  if SETTINGS.treeDensity > 0 then
-    local t1 = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
-    local t2 = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
-    if t1 then meshes[#meshes+1] = t1 end
-    if t2 then meshes[#meshes+1] = t2 end
-  end
-
-  obj:createMesh({ meshes })  -- { {submesh1, submesh2, ...} } = один LOD
+  obj:createMesh({ meshes })
   chunks[index] = { object = obj, s0 = s0, s1 = s1 }
+
+  -- ВИЗУАЛ БЕЗ КОЛЛИЗИИ: деревья и стена — отдельный объект.
+  -- Причина: двусторонние плоскости в одном коллизионном меше с дорогой
+  -- превращались в "чёрную дыру" — машину засасывало в дерево.
+  local vismeshes = {}
+  if SETTINGS.treeWall ~= false then
+    vismeshes[#vismeshes+1] = meshForTreeWall(samples, -1)
+    vismeshes[#vismeshes+1] = meshForTreeWall(samples,  1)
+  end
+  if SETTINGS.treeDensity > 0 then
+    vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
+    vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
+  end
+  -- очистим nil
+  local vm = {}
+  for _,x in ipairs(vismeshes) do if x then vm[#vm+1]=x end end
+  if #vm > 0 then
+    local vo = spawnObject("level69_vis_"..tostring(index))
+    vo:createMesh({ vm })
+    chunks[index].visObject = vo
+  end
   collisionDirty = true
 end
 
@@ -729,6 +710,7 @@ local function deleteChunk(index)
   local c = chunks[index]
   if not c then return end
   if c.object then c.object:delete() end
+  if c.visObject then c.visObject:delete() end
   chunks[index] = nil
   collisionDirty = true
 end
