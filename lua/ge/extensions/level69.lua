@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.5.1"
+local MOD_VERSION = "0.6.0"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -38,8 +38,10 @@ local CFG = {
   minChunkLength = 50,
   maxChunkLength = 400,
   baseChunkLength = 250,
-  chunksAhead = 8,
-  chunksBehind = 2,
+  -- ЧАНКИ В ОБЕ СТОРОНЫ (юзер: "объедини в один, 2..16").
+  -- Человек может поехать в любую сторону сам, поэтому асимметрия 8/2 не имела
+  -- смысла. Одно число = сколько чанков держим и вперёд, и назад.
+  chunksEachSide = 8,
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
 
   -- дорога (профиль зафиксирован 1:1 по Potato Forest — 9 м асфальт)
@@ -47,7 +49,9 @@ local CFG = {
   maxGradePercent = 9.0,   -- максимальный продольный уклон
   maxUpgradePercent = 15.0,-- уклон для перестраховочного моста
 
-  -- параметры сложности (по ТЗ юзера)
+  -- параметры сложности. С 0.6.0 они ВЫВОДЯТСЯ ИЗ СИДА (см. deriveFromSeed).
+  -- Когда сид задан - ползунков нет, карта полностью определяется числом.
+  -- Пустое поле сида -> параметры свободны (рандом на каждый заход).
   noise = 3,               -- 0..10 частота кручения внутри чанка
   insanity = 2,            -- 0..10 скачок длины чанков
   hillHeight = 4,          -- 0..10 амплитуда холмов
@@ -83,6 +87,7 @@ local nextS = 0              -- путь, до которого уже досч�
 local prevS = 0              -- назад
 local cursorF = nil          -- состояние "вперёд"
 local cursorB = nil          -- состояние "назад"
+local lastPlayerS = 0   -- объявлено ДО meshForTrees: от него зависит LOD
 local lastBuildTime = 0
 local collisionDirty = false
 local settingsDirty = false
@@ -111,6 +116,33 @@ local function smoothNoise(d, scale, salt)
   t = smooth01(t)
   return lerp(hash(i+salt*31)*2-1, hash(i+1+salt*31)*2-1, t)
 end
+
+-- ============================================================
+-- ПАРАМЕТРЫ ИЗ СИДА
+-- ============================================================
+-- Юзер: "сид по своему номеру должен выдать сам настройки этих параметров".
+-- То есть число 228 всегда даёт ОДНУ И ТУ ЖЕ карту - без зависимости от того,
+-- какие ползунки стояли в прошлый раз.
+-- Раньше сид задавал только повороты (hash), а шум/бешенство/холмы были
+-- отдельными настройками, поэтому "228" при шуме 3 и при шуме 10 - разные карты.
+-- Теперь всё это детерминированно выводится из числа.
+local function deriveFromSeed(seed)
+  seed = math.floor(math.abs(tonumber(seed) or 1))
+  local function s01(k)
+    -- независимые потоки из одного числа
+    local x = math.sin((seed % 1000000007) * (k * 1.61803 + 0.000001)) * 43758.5453123
+    return x - math.floor(x)
+  end
+  SETTINGS.noise         = 1 + math.floor(s01(1) * 8)    -- 1..8 (без крайностей)
+  SETTINGS.insanity      = 1 + math.floor(s01(2) * 8)
+  SETTINGS.hillHeight    = 1 + math.floor(s01(3) * 8)
+  SETTINGS.hillFrequency = 1 + math.floor(s01(4) * 8)
+  -- густота леса тоже часть карты, но её юзер оставил ползунком:
+  -- НЕ трогаем treeDensity, чтобы он мог её крутить при любом сиде.
+  log("I","level69",string.format("seed %d -> noise=%d insanity=%d hills=%d/%d",
+      seed, SETTINGS.noise, SETTINGS.insanity, SETTINGS.hillHeight, SETTINGS.hillFrequency))
+end
+M.deriveFromSeed = deriveFromSeed
 
 -- ============================================================
 -- ГЕНЕРАЦИЯ ПРОФИЛЯ: типы секций по шуму/бешенству
@@ -608,7 +640,48 @@ local function addPFTree(mesh, base, yaw, hgt, upv)
   end
 end
 
+
+-- БИЛЛОРД ДЕРЕВА (LOD-дальний).
+-- ЭТУ ФУНКЦИЮ ПОТЕРЯЛИ ПРИ ОТКАТЕ: meshForTrees её ВЫЗЫВАЛ, а объявления не
+-- было - "attempt to call global 'addTreeBillboard' (a nil value)".
+-- Именно поэтому LOD "не работал никогда": включение билбордов = краш.
+-- Крест из двух скрещённых квадов (как в Potato Forest): дешевле меша,
+-- но не исчезает при взгляде сбоку.
+local function addTreeBillboard(mesh, base, yaw, hgt, wid, upv)
+  local ch, sh = math.cos(yaw), math.sin(yaw)
+  local hw = wid * 0.5
+  -- два перпендикулярных полотна: под yaw и под yaw+90
+  for k = 0, 1 do
+    local a = yaw + k * (math.pi * 0.5)
+    local ca, sa = math.cos(a), math.sin(a)
+    -- по горизонтали: вдоль (ca,sa); по вертикали: +Z
+    local corners = {
+      { -hw, 0.0, 0.0, 1.0 },   -- левый низ   (u=0, v=1)
+      {  hw, 0.0, 1.0, 1.0 },   -- правый низ  (u=1, v=1)
+      {  hw, hgt, 1.0, 0.0 },   -- правый верх (u=1, v=0)
+      { -hw, hgt, 0.0, 0.0 },   -- левый верх  (u=0, v=0)
+    }
+    local ids = {}
+    for ci, c in ipairs(corners) do
+      local wp = {
+        x = base.x + c[1]*ca,
+        y = base.y + c[1]*sa,
+        z = base.z + c[2],
+      }
+      ids[ci] = addVertex(mesh, wp, c[3], c[4], upv)
+    end
+    -- два треугольника квада
+    mesh.faces[#mesh.faces+1] = {v=ids[1],u=ids[1],n=ids[1]}
+    mesh.faces[#mesh.faces+1] = {v=ids[2],u=ids[2],n=ids[2]}
+    mesh.faces[#mesh.faces+1] = {v=ids[3],u=ids[3],n=ids[3]}
+    mesh.faces[#mesh.faces+1] = {v=ids[1],u=ids[1],n=ids[1]}
+    mesh.faces[#mesh.faces+1] = {v=ids[3],u=ids[3],n=ids[3]}
+    mesh.faces[#mesh.faces+1] = {v=ids[4],u=ids[4],n=ids[4]}
+  end
+end
+
 -- ДЕРЕВЬЯ С LOD:
+
 --   близко (< lodDistance) — настоящий PF-меш (4 tri)
 --   далеко — билборд-крест (4 tri)
 -- ПРАВИЛА:
@@ -635,8 +708,12 @@ local function meshForTrees(samples, side, density, idx)
   end
   -- вероятность появления дерева в точке: на 5+ всегда 1.0 (плотно)
   local target = (density >= 5) and 1.0 or lerp(0.3, 1.0, density/5)
+  -- LOD БЫЛ МЁРТВ: SETTINGS._camS НИКОГДА не присваивался, поэтому
+  -- camS = nil -> camDist = 0 -> 0 < lodDist ВСЕГДА -> рисовался полный меш
+  -- в любом случае. Ползунок "LOD деревьев" не мог повлиять ни на что.
+  -- Теперь берём РЕАЛЬНУЮ позицию машины вдоль дороги.
   local lodDist = SETTINGS.lodDistance or 120
-  local camS = SETTINGS._camS
+  local camS = lastPlayerS or 0
 
   local s = samples[1].s
   local sEnd = samples[#samples].s
@@ -910,7 +987,6 @@ end
 -- ============================================================
 -- ПОТОКОВАЯ ГЕНЕРАЦИЯ
 -- ============================================================
-local lastPlayerS = 0
 local function playerS()
   local veh = be and be:getPlayerVehicle(0)
   if not veh then return lastPlayerS end
@@ -1018,8 +1094,9 @@ local function streamAndTrim()
   -- при коротких чанках (50 м) "8 * 250" давало 2000 м = 40 лишних чанков,
   -- а назад получалось почти ничего. Юзер видел обратное: сзади в 3 раза
   -- больше чанков, чем спереди.
-  local aheadChunks  = math.max(2, SETTINGS.chunksAhead  or 8)
-  local behindChunks = math.max(0, SETTINGS.chunksBehind or 2)
+  local each = math.floor(clamp(tonumber(SETTINGS.chunksEachSide) or 8, 2, 16))
+  local aheadChunks  = each
+  local behindChunks = each
 
   -- граница вперёд: конец aheadChunks-го чанка от текущего
   local ci = chunkIndexAt(s)
@@ -1112,7 +1189,7 @@ end
 -- (туман/время) НЕ ПРИМЕНЯЛАСЬ. Отсюда "всё в разделе МИР не работает".
 local NEEDS_REBUILD = {
   noise = true, insanity = true, hillHeight = true, hillFrequency = true,
-  chunksAhead = true, chunksBehind = true, treeDensity = true,
+  chunksEachSide = true, treeDensity = true,
 }
 local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
 local LIVE_TREES = { lodDistance = true }
@@ -1152,86 +1229,44 @@ end
 local function renderSettingsContents()
   local im = IM()
   if not im then return end
-  im.Text("level-69: бесконечная дорога. Жми R — новая трасса.")
-  im.Separator()
-  -- СИД: пустая строка = случайный при каждом заходе в мир.
-  -- Вписал число — карта будет ровно эта (1 .. 2147483646).
-  im.Text("СИД ТРАССЫ  (1 .. 2147483646)")
-  -- Юзер заметил: без поля ввода кнопки бесполезны. Делаем НАСТОЯЩЕЕ поле.
-  -- im.InputText в BeamNG принимает изменяемый буфер (im.ArrayChar), а не строку.
-  local MINSEED, MAXSEED = 1, 2147483646
-  local seedTxt = SETTINGS.seedFixed and tostring(SETTINGS.seedFixed) or ""
-  im.Text("Текущий: "..(seedTxt ~= "" and seedTxt or ("случайный ("..tostring(SETTINGS.seed)..")")))
 
-  -- Поле ввода сида. Раньше im.InputText вызывался как im.InputText(label, buf, 24, 0, nil)
-  -- и в текущей версии игры падал (pcall ловил) -> юзер видел битую подпись и
-  -- НЕ МОГ писать число ("может туда число вписывать надо, не?"). Теперь как в
-  -- рабочих модах: im.InputText(label, buf, im.GetLengthArrayCharPtr(buf)).
+  -- ==== СИД ====
+  -- Пусто = случайная карта при каждом заходе, параметры свободны.
+  -- Число = ровно эта карта. Шум/бешенство/холмы ВЫВОДЯТСЯ из числа,
+  -- поэтому "228" всегда даёт одну и ту же дорогу.
   if not SEED_BUF then SEED_BUF = im.ArrayChar(24, "") end
-  im.Text("Сид (число):")
+  im.Text("Сид")
   im.SameLine()
   local okIn = pcall(function()
     local ffiOk, ffi = pcall(require, "ffi")
-    if not ffiOk then error("ffi недоступен") end
-    local changed = im.InputText("##seedfield", SEED_BUF, im.GetLengthArrayCharPtr(SEED_BUF))
-    if changed then
-      local str = ffi.string(SEED_BUF)
-      local v = tonumber(str)
-      if v and v >= MINSEED and v <= MAXSEED then
+    if not ffiOk then error("ffi") end
+    if im.InputText("##seedfield", SEED_BUF, im.GetLengthArrayCharPtr(SEED_BUF)) then
+      local v = tonumber(ffi.string(SEED_BUF))
+      if v and v >= 1 and v <= 2147483646 then
         SETTINGS.seedFixed = math.floor(v)
-      elseif str == "" then
+        SETTINGS.seed = SETTINGS.seedFixed
+        deriveFromSeed(SETTINGS.seed)
+        M.regenerate(SETTINGS.seed)
+      elseif ffi.string(SEED_BUF) == "" then
         SETTINGS.seedFixed = nil
       end
     end
   end)
-  if not okIn then
-    im.Text("(поле недоступно, пользуйся кнопками)")
-  end
-  if im.Button("Случ.") then
+  if not okIn then im.Text("(нет поля ввода)") end
+  im.SameLine()
+  if im.Button("сброс") then
     SETTINGS.seedFixed = nil
-    M.regenerate(math.random(MINSEED, MAXSEED))
+    pcall(function()
+      local ffi = require("ffi")
+      local b = ffi.cast("char*", SEED_BUF)
+      if b then b[0] = 0 end
+    end)
+    M.regenerate()
   end
-  im.SameLine()
-  if im.Button("-1000") then
-    local v = (SETTINGS.seedFixed or SETTINGS.seed) - 1000
-    if v < MINSEED then v = MINSEED end
-    SETTINGS.seedFixed = v
-  end
-  im.SameLine()
-  if im.Button("+1000") then
-    local v = (SETTINGS.seedFixed or SETTINGS.seed) + 1000
-    if v > MAXSEED then v = MAXSEED end
-    SETTINGS.seedFixed = v
-  end
-  im.SameLine()
-  if im.Button("Применить") then
-    local v = tonumber(SETTINGS.seedFixed) or SETTINGS.seed
-    if v < MINSEED then v = MINSEED end
-    if v > MAXSEED then v = MAXSEED end
-    SETTINGS.seed = math.floor(v)
-    M.regenerate(SETTINGS.seed)
-  end
-  im.Text("Впиши число в поле выше и жми Применить (или крути кнопками).")
+
   im.Separator()
-  im.Text("СЛОЖНОСТЬ")
-  sliderInt("noise", "Шум (0..10)", 0, 10)
-  sliderInt("insanity", "Бешенство (0..10)", 0, 10)
-  sliderInt("hillHeight", "Высота холмов (0..10)", 0, 10)
-  sliderInt("hillFrequency", "Частота холмов (0..10)", 0, 10)
-  im.Separator()
-  im.Text("ДОРОГА")
-  im.Text("Профиль как в Potato Forest (9 м + обочина 2.5 м с каждой стороны)")
-  im.Separator()
-  im.Text("МИР")
-  sliderInt("treeDensity", "Плотность деревьев (0..10)", 0, 10)
-  sliderFloat("lodDistance", "LOD деревьев (м)", 30, 400)
-  sliderFloat("fogVisibility", "Туман: видимость (м)", 100, 2000)
-  sliderFloat("timeOfDay", "Время суток (час)", 0, 24)
-  im.Separator()
-  im.Text("ПОТОК")
-  sliderInt("chunksAhead", "Чанков вперёд", 2, 16)
-  sliderInt("chunksBehind", "Чанков назад", 0, 8)
-  if im.Button("Новая трасса (Ctrl+R)") then M.regenerate(math.random(1,2147483646)) end
+  sliderInt("treeDensity", "Плотность деревьев", 0, 10)
+  sliderInt("chunksEachSide", "Чанков в каждую сторону", 2, 16)
 end
 
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
@@ -1490,8 +1525,11 @@ function M.start()
   -- была ОДНА И ТА ЖЕ. Плюс math.randomseed ни разу не вызывался, так что
   -- и math.random() выдавал одинаковую последовательность после перезапуска.
   if SETTINGS.seedFixed then
-    -- юзер зафиксировал сид в GUI -> всегда эта карта
+    -- юзер зафиксировал сид в GUI -> ВСЕГДА эта карта.
+    -- И параметры (шум/бешенство/холмы) берём ИЗ ЧИСЛА, а не из ползунков:
+    -- иначе "228" при шуме 3 и при шуме 10 - две разные дороги.
     SETTINGS.seed = math.floor(SETTINGS.seedFixed)
+    deriveFromSeed(SETTINGS.seed)
     log("I","level69","fixed seed: "..tostring(SETTINGS.seed))
   elseif SETTINGS.newSeedOnStart then
     local t = os.time and os.time() or 0
@@ -1568,23 +1606,37 @@ function M.regenerate(seed)
   -- одинаковым после перезапуска (math.randomseed не вызывался), R строил
   -- ТУ ЖЕ самую карту. Плюс при seedFixed сид вообще не менялся.
   if type(seed) == "number" then
+    -- СИД ЗАДАЁТСЯ ЯВНО -> ФИКСИРУЕМ ЕГО.
+    -- Это и была причина "228 дал другую карту": regenerate(228) ставил
+    -- только SETTINGS.seed, а SETTINGS.seedFixed оставался nil, поэтому
+    -- следующий start() (перезаход в мир) снова выбирал СЛУЧАЙНЫЙ сид и
+    -- перетирал 228.
     SETTINGS.seed = math.floor(seed)
-    SETTINGS.seedFixed = nil          -- R всегда сбрасывает фиксацию
+    SETTINGS.seedFixed = SETTINGS.seed
+    deriveFromSeed(SETTINGS.seed)      -- параметры из числа
   else
-    -- без аргумента: новый случайный сид.
+    -- без аргумента (Ctrl+R / кнопка "сброс"): новый случайный сид.
     -- os.clock() в тестах/на быстрых нажатиях может не успеть измениться,
     -- поэтому добавляем монотонный счётчик - два одинаковых сида подряд
     -- физически невозможны.
     regenCounter = (regenCounter or 0) + 1
     math.randomseed((os.time and os.time() or 0) + math.floor((os.clock() or 0)*1000000) + regenCounter)
     SETTINGS.seed = math.random(1, 2147483646)
-    SETTINGS.seedFixed = nil
+    SETTINGS.seedFixed = nil          -- случайная карта => фиксации нет
+    deriveFromSeed(SETTINGS.seed)     -- и параметры под неё
   end
   log("I","level69","regenerate -> seed="..tostring(SETTINGS.seed))
   if active then
     rebuild()
     placeVehicleOnRoad()
   end
+end
+
+-- Установить настройку извне (нужно для тестов и для будущего UI).
+function M.setSetting(key, value)
+  if SETTINGS[key] == nil and not (CFG[key] ~= nil) then return false end
+  SETTINGS[key] = value
+  return true
 end
 
 function M.getSettings()
