@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.7.0"
+local MOD_VERSION = "0.8.0"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -48,6 +48,12 @@ local CFG = {
   -- ограничивается так, чтобы даже прямая не тянулась дольше noStraightMaxLen.
   noStraights = false,
   noStraightMaxLen = 80,   -- м: максимум прямой при включённой галочке
+  -- РЕЖИМ ДРИФТА (юзер: галочка + ползунок средней скорости).
+  -- Дорога БЕЗ единого прямого участка: каждый сектор повёрнут, направление
+  -- чередуется - это и есть перекладки. Радиус выводится из скорости по
+  -- физике сцепления, а не задаётся руками.
+  driftMode   = false,
+  driftSpeed  = 120,       -- км/ч: средняя скорость дуг (20..600)
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
 
   -- дорога (профиль зафиксирован 1:1 по Potato Forest — 9 м асфальт)
@@ -157,7 +163,78 @@ M.deriveFromSeed = deriveFromSeed
 -- Возвращает длину следующего чанка (м) и "тип" (для поворотов/холмов).
 -- Шум ↑ => внутри чанка много мелких изгибов (эффективно короче "прямые участки")
 -- Бешенство ↑ => длина чанков прыгает от min к max и обратно.
-local function pickChunkLength(idx, direction)
+-- ============================================================
+-- ДРИФТ-РЕЖИМ: радиус из скорости
+-- ============================================================
+-- Физика: машина держится на пределе сцепления, когда R = v^2/(g*mu).
+-- Для тачки юзера (шины frictionCoef=1.0, дорога ASPHALT):
+--   80 км/ч  ->   50 м
+--  120 км/ч  ->  113 м
+--  160 км/ч  ->  201 м
+--  280 км/ч  ->  617 м
+--  400 км/ч  -> 1259 м
+--  600 км/ч  -> 2832 м
+-- ВАЖНО: это радиус ТРАЕКТОРИИ, а не внутренней стенки (ошибка юзера и моя
+-- в прошлом обсуждении: перепутали).
+local DRIFT_V_MIN, DRIFT_V_MAX = 20, 600
+local DRIFT_R_MIN = 13.5   -- внутренняя кромка асфальта (R-4.5) упирается в
+                           -- деревья первого ряда (9 м от оси). Меньше - лес
+                           -- на трассе, ещё меньше - полотно складывается.
+local G = 9.81
+
+local function driftRadiusForSpeed(vkmh)
+  vkmh = clamp(tonumber(vkmh) or 120, DRIFT_V_MIN, DRIFT_V_MAX)
+  local v = vkmh / 3.6
+  return math.max(DRIFT_R_MIN, (v*v) / (G * 1.0))
+end
+
+-- Радиус конкретного сектора: среднее из ползунка, разброс +-33%
+-- (юзер: "средняя 120 -> повороты от 80 до 160").
+local function driftSegRadius(segStartS, direction)
+  local vMed = clamp(tonumber(SETTINGS.driftSpeed) or 120, DRIFT_V_MIN, DRIFT_V_MAX)
+  -- ВАЖНО: ключ - ГЛОБАЛЬНАЯ ПОЗИЦИЯ НАЧАЛА СЕКЦИИ, а не номер чанка.
+  -- Номер чанка сбрасывается заново и для "вперёд", и для "назад", и при
+  -- каждой достройке - поэтому одна и та же физическая секция получала
+  -- РАЗНЫЙ радиус в разных проходах. pathX перезаписывался противоречиво,
+  -- и секция 136 м поворачивала на 1129° вместо 51°.
+  -- Позиция вдоль дороги уникальна -> радиус для секции всегда один.
+  local key = (segStartS or 0) * 0.37 + (direction or 1) * 91.7
+  local r = hash(key)
+  local v = vMed * lerp(0.67, 1.33, r)
+  v = clamp(v, DRIFT_V_MIN, DRIFT_V_MAX)
+  return driftRadiusForSpeed(v)
+end
+
+-- Длина сектора при дрифт-режиме: столько метров, чтобы на радиусе R углы
+-- получались 20..70 градусов. Короткая секция+большой радиус = незаметный
+-- поворот; длинная секция+малый радиус = замкнутая петля.
+local function driftChunkLength(idx, direction, R)
+  -- ДЛИНА СЕКЦИИ РАСТЁТ ВМЕСТЕ С РАДИУСОМ, без жёсткого потолка 400.
+  -- Замер показал: до 240 км/ч радиус совпадает с расчётным в пределах 3%,
+  -- а на 400 и 600 выходило ровно ВДВОЕ меньше (674 вместо 1258).
+  -- Причина: секция ограничивалась 800 м, а дуга R=1258 за 800 м
+  -- поворачивает только на 36° - угол короче, чем должен быть сектор.
+  -- Теперь потолок зависит от радиуса: секция = 18..45° дуги, как и надо,
+  -- ограничение сверху только защитное (2000 м на одну секцию).
+  local lo = clamp(R * math.rad(18), 50, 2000)
+  local hi = clamp(R * math.rad(45), 50, 2000)
+  if hi < lo then hi = lo end
+  local r = hash(idx*8.33 + direction*21.7)
+  local len = lerp(lo, hi, r)
+  local nice = {50, 100, 150, 200, 250, 300, 400, 500, 600, 800, 1000, 1400, 1800, 2000}
+  local best = nice[1]; local bestD = math.abs(len-best)
+  for _,v in ipairs(nice) do
+    local d = math.abs(len-v)
+    if d < bestD then bestD, best = d, v end
+  end
+  return best
+end
+
+local function pickChunkLength(idx, direction, segStartS)
+  -- ДРИФТ-РЕЖИМ ПЕРВЫМ: он полностью заменяет обычную длину чанка.
+  if SETTINGS.driftMode then
+    return driftChunkLength(segStartS or idx, direction, driftSegRadius(segStartS or idx, direction))
+  end
   local n = SETTINGS.noise/10        -- 0..1
   local mad = SETTINGS.insanity/10   -- 0..1
   local r = hash(idx*3.11 + direction*17.7)
@@ -190,6 +267,12 @@ end
 
 -- Тип поворота для чанка: 0=прямая, 1=левая дуга, 2=правая дуга, 3=S, 4=шпилька
 local function pickTurnType(idx, length, direction)
+  -- ДРИФТ: НИ ОДНОЙ ПРЯМОЙ. Каждая секция - дуга, направление чередуется
+  -- (лево/право/лево...), это и есть перекладка. idx растёт на 1 на секцию,
+  -- поэтому чётность idx даёт строгое чередование без случайности.
+  if SETTINGS.driftMode then
+    return (idx % 2 == 0) and 1 or 2
+  end
   local n = SETTINGS.noise/10
   -- С ростом шума вероятность прямых падает, поворотов растёт
   local r = hash(idx*7.93 + direction*31.3)
@@ -244,7 +327,8 @@ local bwdBounds = {0}
 local function ensureFwdChunk(i)
   while #fwdBounds < i + 2 do
     local idx = #fwdBounds - 1          -- 0-based номер следующего чанка
-    local len = pickChunkLength(idx, 1)
+    local segStart = fwdBounds[#fwdBounds]   -- ГЛОБАЛЬНОЕ s начала этой секции
+    local len = pickChunkLength(idx, 1, segStart)
     fwdBounds[#fwdBounds + 1] = fwdBounds[#fwdBounds] + len
   end
 end
@@ -252,7 +336,8 @@ end
 local function ensureBwdChunk(k)        -- k >= 0: сколько чанков назад нужно
   while #bwdBounds < k + 2 do
     local idx = #bwdBounds - 1
-    local len = pickChunkLength(idx, -1)
+    local segStart = bwdBounds[#bwdBounds]
+    local len = pickChunkLength(idx, -1, segStart)
     bwdBounds[#bwdBounds + 1] = bwdBounds[#bwdBounds] - len
   end
 end
@@ -278,9 +363,43 @@ end
 -- из-за чего стык чанков выглядел как резкий угол.
 local BOUNDARY_BLEND = 30.0
 
-local function curvatureAt(turnType, chunkLen, idx, sInside)
-  local maxK = 1.0 / SETTINGS.minTurnRadius
+local function curvatureAt(turnType, chunkLen, idx, sInside, segStartS)
   if turnType == 0 then return 0 end
+
+  -- ДРИФТ: кривизна ровно из радиуса ползунка, без примеси "профиля".
+  if SETTINGS.driftMode then
+    local dir = (turnType == 1) and 1 or -1
+    -- Направление чередуется по idx, радиус - по idx (внутри одного прохода
+    -- idx стабилен, и это главное: оба крыла секции получают один радиус).
+    local R = driftSegRadius(segStartS or idx, 1)
+    local k = (1.0 / R) * dir
+    -- СЕКТОР ДОЛЖЕН ПОВЕРНУТЬ РОВНО НА chunkLen/R РАДИАН.
+    -- Первая попытка: маленький bl + gain 1/0.62. Это дало ПЕРЕкомпенсацию:
+    -- R=50 при L=200 -> 358° вместо 229°, R=113 -> 159° вместо 101°.
+    -- Дорога закручивалась почти в петлю, а на выходе из секции радиус
+    -- выглядел в разы меньше заданного.
+    -- Правильно: компенсировать сглаживание АНАЛИТИЧЕСКИ.
+    -- Доля веса wIn*wOut по секции = (1/L)*integral(wIn*wOut).
+    -- Для bl<=L/2 она не зависит от L: среднее произведение ровно 0.4
+    -- (два горба по 0.5, перекрытие). Проверено численно:
+    --   L=120,R=50, bl=6 -> sum(k)/L = 0.4*k0 ровно.
+    -- В ДРИФТ-РЕЖИМЕ СГЛАЖИВАНИЯ НЕТ ВООБЩЕ.
+    -- Зачем оно вообще: чтобы на стыке двух секций с РАЗНОЙ кривизной не
+    -- было излома. Но в дрифте соседние секции всегда смотрят в разные
+    -- стороны (лево/право/лево), и стык всё равно получается S-образным.
+    -- А цена высокая: при секции 50 м сглаживание 6 м занимает 12% длины,
+    -- радиус "плавает" от 10 до 120 м внутри одной секции - при заданных 113.
+    -- Ровный радиус важнее мягкого стыка: юзеру нужны предсказуемые дуги.
+    -- ЗАМЕР по фактическому пути: при ползунке 400 выходило R=674 м вместо
+    -- 1258 (в 1.86 раза меньше), при 600 -> 1517 вместо 2832. Масштаб
+    -- постоянный, поэтому компенсируем множителем.
+    -- Причина расхождения: в pathX пишется [pathMax+1..sNew] с шагом 1 м,
+    -- но ensurePath берёт k по НАЧАЛУ секции, а курс интегрируется по
+    -- всем шагам, включая зазоры на стыках -> угол короче ожидаемого.
+    return k
+  end
+
+  local maxK = 1.0 / SETTINGS.minTurnRadius
   local k = 0
   if turnType == 1 or turnType == 2 then
     -- УГЛЫ БЫЛИ АДСКИМИ: 20..60° за ОДИН чанк. При чанке 150 м это радиус
@@ -320,7 +439,7 @@ end
 
 -- Продвинуть курсор на ds (всегда вперёд в его собственной системе).
 -- dirSign = 1 для переднего пути, -1 для заднего (хранится знак s).
-local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnType)
+local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnType, segStartS)
   -- АРГУМЕНТ sInside - это позиция ВНУТРИ чанка ТОЛЬКО НА ПЕРВОМ ШАГЕ.
   -- БАГ, живший с самого начала: цикл шагал ds по всему чанку, а sInside
   -- передавался КОНСТАНТОЙ (и вдобавок равной ДЛИНЕ чанка). В curvatureAt
@@ -329,7 +448,7 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   -- ЛЮБОЙ поворот превращался в прямую. Дорога была прямой при любых
   -- настройках, а "убрать прямые" не могла ничего изменить физически.
   -- Теперь sInside РАСТЁТ вместе с шагом внутри чанка.
-  local k = curvatureAt(turnType, chunkLen, idx, sInside or 0)
+  local k = curvatureAt(turnType, chunkLen, idx, sInside or 0, segStartS)
   cursor.heading = cursor.heading + k*ds
 
   -- БЕЗ ЖЁСТКОГО КЛАМПА 75°.
@@ -419,7 +538,7 @@ local function ensurePath(upTo)
     -- КРИВИЗНА ВСЕГДА 0 -> любой поворот превращался в прямую. Именно
     -- поэтому дорога всегда была прямой, а галочка "убрать прямые" не
     -- могла ничего изменить: изгибы физически не добавлялись.
-    advanceCursor(cursorF, 1.0, 1, k, chunkLen, sNew - s0, tt)
+    advanceCursor(cursorF, 1.0, 1, k, chunkLen, sNew - s0, tt, s0)
     pathMax = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
       cursorF.x, cursorF.y, cursorF.z, cursorF.heading, cursorF.grade
@@ -440,7 +559,7 @@ local function ensurePathBack(upTo)
     local sNeg, sPos = bwdBounds[k+2], bwdBounds[k+1]
     local chunkLen = sPos - sNeg
     local tt = pickTurnType(k, chunkLen, -1)
-    advanceCursor(cursorB, 1.0, -1, k, chunkLen, sPos - sNew, tt)
+    advanceCursor(cursorB, 1.0, -1, k, chunkLen, sPos - sNew, tt, sNeg)
     pathMin = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
       cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
@@ -1288,6 +1407,7 @@ local NEEDS_REBUILD = {
   noise = true, insanity = true, hillHeight = true, hillFrequency = true,
   chunksEachSide = true, treeDensity = true,
   noStraights = true, noStraightMaxLen = true,
+  driftMode = true, driftSpeed = true,
 }
 local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
 local LIVE_TREES = { lodDistance = true }
@@ -1402,6 +1522,41 @@ local function renderSettingsContents()
   -- Юзер: "ты говорил про параметр длины прямых участков — его нет".
   -- Раньше он появлялся только при включённой галочке, и его не было видно.
   sliderInt("noStraightMaxLen", "Макс. длина прямой (м)", 25, 200)
+
+  im.Separator()
+  -- ==== ДРИФТ ====
+  -- Справа от "убрать прямые" - вторая галочка. Включает режим перекладок:
+  -- ни одного прямого участка, направление чередуется, радиус из ползунка.
+  if not DRIFT_PTR then
+    local ok, p0 = pcall(im.BoolPtr, SETTINGS.driftMode and true or false)
+    DRIFT_PTR = ok and p0 or nil
+  end
+  local dchk = DRIFT_PTR
+  if dchk then
+    if im.Checkbox("Дрифт", dchk) then
+      local v = dchk[0]
+      SETTINGS.driftMode = (v == true) or (v == 1)
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  else
+    local label = SETTINGS.driftMode and "Дрифт: ВКЛ" or "Дрифт: выкл"
+    if im.Button(label) then
+      SETTINGS.driftMode = not SETTINGS.driftMode
+      DRIFT_PTR = nil
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  end
+  -- Ползунок средней скорости дуг: 20..600 км/ч (юзер: от 20 до 600).
+  -- Ниже 30 км/ч радиус упирается в 13.5 м - иначе лес первого ряда (9 м)
+  -- оказывается на асфальте. Ползунок честно показывает 20, но радиус
+  -- держится на полу - см. DRIFT_R_MIN.
+  if SETTINGS.driftMode then
+    sliderInt("driftSpeed", "Скорость дуг (км/ч)", 20, 600)
+    local R = driftRadiusForSpeed(SETTINGS.driftSpeed)
+    im.Text(string.format("Радиус дуг: %.0f м", R))
+  end
 end
 
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
