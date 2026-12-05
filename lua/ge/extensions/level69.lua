@@ -1,0 +1,819 @@
+-- level69.lua — процедурная бесконечная дорога "level-69" для BeamNG.drive
+-- Backrooms-вайб: шоссе в лесу, средний туман, время 19:00.
+--
+-- АРХИТЕКТУРА:
+--  * Кольцевой буфер чанков: N вперёд, M назад. Проехал один → создаётся новый впереди,
+--    старый позади удаляется. Максимум живых чанков ограничен (память!).
+--  * При спавне дорога уже есть на 500 м в обе стороны (SPAWN_HALF_LENGTH).
+--  * Движение назад НЕ вспоминает трассу: новые чанки сзади генерируются с нуля.
+--  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
+--  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
+
+local M = {}
+M.dependencies = {"ui_imgui"}
+local im = ui_imgui
+
+-- ============================================================
+-- НАСТРОЙКИ (все настраиваются в GUI, сохраняются в SETTINGS)
+-- ============================================================
+local CFG = {
+  seed = 69001,
+
+  -- чанки
+  minChunkLength = 15,
+  maxChunkLength = 400,
+  baseChunkLength = 250,
+  chunksAhead = 8,
+  chunksBehind = 2,
+  spawnHalfLength = 500,   -- дороги в обе стороны при спавне
+
+  -- дорога
+  roadWidth = 12.0,
+  shoulderWidth = 1.6,     -- полоса отбойника/обочины
+  grassWidth = 40.0,       -- газон по краям
+  meshStep = 6.0,          -- шаг продольной сетки (м); 250/6 ≈ 42 сегмента
+  maxGradePercent = 9.0,   -- максимальный продольный уклон
+  maxUpgradePercent = 15.0,-- уклон для перестраховочного моста
+
+  -- параметры сложности (по ТЗ юзера)
+  noise = 3,               -- 0..10 частота кручения внутри чанка
+  insanity = 2,            -- 0..10 скачок длины чанков
+  hillHeight = 4,          -- 0..10 амплитуда холмов
+  hillFrequency = 3,       -- 0..10 частота холмов
+
+  -- мир
+  treeDensity = 8,         -- 0..10 плотность деревьев у дороги
+  fogVisibility = 500.0,   -- дальность тумана (м)
+  timeOfDay = 19.0,        -- час суток по умолчанию
+
+  -- защита
+  minTurnRadius = 40.0,    -- минимальный радиус поворота (м), физически проходимый
+  bridgeClearance = 9.0,   -- высота моста над нижней дорогой при пересечении
+  maxLiveChunks = 24,
+}
+
+local SETTINGS = {}
+for k,v in pairs(CFG) do SETTINGS[k] = v end
+
+-- ============================================================
+-- СОСТОЯНИЕ
+-- ============================================================
+local active = false
+local chunks = {}            -- index -> {object, s0, s1, meshes}
+local pathPoints = {}        -- упорядоченные точки центральной линии {x,y,z,s,heading,grade,bank}
+local nextS = 0              -- путь, до которого уже досчитана линия (вперёд)
+local prevS = 0              -- назад
+local cursorF = nil          -- состояние "вперёд"
+local cursorB = nil          -- состояние "назад"
+local lastBuildTime = 0
+local collisionDirty = false
+local settingsDirty = false
+local settingsChangedAt = 0
+local lastSettingsUiError = nil
+
+-- ============================================================
+-- УТИЛИТЫ
+-- ============================================================
+local function clamp(x,a,b) return math.max(a, math.min(b, x)) end
+local function lerp(a,b,t) return a + (b-a)*t end
+local function smooth01(t) t = clamp(t,0,1); return t*t*t*(t*(t*6-15)+10) end
+
+local function hash(n)
+  local x = math.sin((n + SETTINGS.seed*13.37) * 127.1) * 43758.5453123
+  return x - math.floor(x)
+end
+
+-- псевдослучайное в диапазоне [-1..1] от индекса
+local function hash2(n) return hash(n)*2-1 end
+
+-- сглаженный шум по "расстоянию" для высот
+local function smoothNoise(d, scale, salt)
+  local q = d/scale + salt
+  local i = math.floor(q); local t = q-i
+  t = smooth01(t)
+  return lerp(hash(i+salt*31)*2-1, hash(i+1+salt*31)*2-1, t)
+end
+
+-- ============================================================
+-- ГЕНЕРАЦИЯ ПРОФИЛЯ: типы секций по шуму/бешенству
+-- ============================================================
+-- Возвращает длину следующего чанка (м) и "тип" (для поворотов/холмов).
+-- Шум ↑ => внутри чанка много мелких изгибов (эффективно короче "прямые участки")
+-- Бешенство ↑ => длина чанков прыгает от min к max и обратно.
+local function pickChunkLength(idx, direction)
+  local n = SETTINGS.noise/10        -- 0..1
+  local mad = SETTINGS.insanity/10   -- 0..1
+  local r = hash(idx*3.11 + direction*17.7)
+
+  -- Базовая длина: при бешенстве 0 — стабильная ~base; при 10 — разброс от min до max
+  local target = lerp(SETTINGS.baseChunkLength,
+                      lerp(SETTINGS.minChunkLength, SETTINGS.maxChunkLength, r),
+                      mad)
+
+  -- При высоком шуме чанки короче (чаще "события") — но не ниже min
+  target = target * lerp(1.0, 0.45, n)
+  target = clamp(target, SETTINGS.minChunkLength, SETTINGS.maxChunkLength)
+
+  -- Округляем до "красивых" значений: 15, 25, 50, 100, 200, 300, 400
+  local nice = {15, 25, 50, 100, 150, 200, 250, 300, 400}
+  local best = nice[1]; local bestD = math.abs(target-best)
+  for _,v in ipairs(nice) do
+    local d = math.abs(target-v)
+    if d < bestD then bestD, best = d, v end
+  end
+  if mad < 0.15 and n < 0.2 then best = SETTINGS.baseChunkLength end
+  return best
+end
+
+-- Тип поворота для чанка: 0=прямая, 1=левая дуга, 2=правая дуга, 3=S, 4=шпилька
+local function pickTurnType(idx, length, direction)
+  local n = SETTINGS.noise/10
+  -- С ростом шума вероятность прямых падает, поворотов растёт
+  local r = hash(idx*7.93 + direction*31.3)
+  if r > lerp(0.92, 0.25, n) then
+    -- особое "событие": S или шпилька
+    if hash(idx*11.1) > 0.55 then return 3 end
+    return 4
+  end
+  if r > lerp(0.55, 0.05, n) then
+    return (hash(idx*5.37) > 0.5) and 1 or 2
+  end
+  return 0
+end
+
+-- Максимальная кривизна (рад/м) для типа и длины при данном радиусе
+local function curvatureFor(turnType, length, idx)
+  local maxK = 1.0 / SETTINGS.minTurnRadius
+  if turnType == 0 then return 0 end
+  if turnType == 1 or turnType == 2 then
+    -- дуга на 20..60 градусов, но не круче minTurnRadius
+    local deg = lerp(20, 60, hash(idx*2.22))
+    local k = math.rad(deg)/length
+    return clamp(k, -maxK*0.35, maxK*0.35) * ((turnType==1) and 1 or -1)
+  elseif turnType == 3 then
+    -- S: два полуповорота по половине длины
+    local k = math.rad(lerp(18, 35, hash(idx*4.44)))/(length*0.5)
+    return clamp(k, 0, maxK*0.6) * (hash(idx*6.66)>0.5 and 1 or -1)
+  else
+    -- шпилька: круто, но не круче minTurnRadius
+    local k = math.rad(75)/length
+    return clamp(k, 0, maxK) * (hash(idx*8.88)>0.5 and 1 or -1)
+  end
+end
+
+-- ============================================================
+-- ГРАНИЦЫ ЧАНКОВ
+-- ============================================================
+-- fwdBounds[1] = 0 (старт чанка 0). Чанк i (i>=0) занимает
+-- [fwdBounds[i+1], fwdBounds[i+2]].
+-- bwdBounds[1] = 0. Чанк -k (k>=1) занимает
+-- [bwdBounds[k+2], bwdBounds[k+1]].
+local fwdBounds = {0}
+local bwdBounds = {0}
+
+local function ensureFwdChunk(i)
+  while #fwdBounds < i + 2 do
+    local idx = #fwdBounds - 1          -- 0-based номер следующего чанка
+    local len = pickChunkLength(idx, 1)
+    fwdBounds[#fwdBounds + 1] = fwdBounds[#fwdBounds] + len
+  end
+end
+
+local function ensureBwdChunk(k)        -- k >= 0: сколько чанков назад нужно
+  while #bwdBounds < k + 2 do
+    local idx = #bwdBounds - 1
+    local len = pickChunkLength(idx, -1)
+    bwdBounds[#bwdBounds + 1] = bwdBounds[#bwdBounds] - len
+  end
+end
+
+-- ============================================================
+-- ТРАЕКТОРИЯ
+-- ============================================================
+local pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+local pathMin, pathMax = 0, 0          -- диапазон s, для которого есть точки
+local cursorF = nil                    -- вперёд: s = 0,1,2,...
+local cursorB = nil                    -- назад:  собственный курс, смотрит в -y
+
+local function newCursor(heading)
+  return {x=0, y=0, z=40, heading=heading, grade=0, s=0}
+end
+
+-- Кривизна (рад/м) на текущем участке. turnType: 0 прямо, 1 лево, 2 право, 3 S, 4 шпилька
+local function curvatureAt(turnType, chunkLen, idx, sInside)
+  local maxK = 1.0 / SETTINGS.minTurnRadius
+  if turnType == 0 then return 0 end
+  local k = 0
+  if turnType == 1 or turnType == 2 then
+    local deg = lerp(20, 60, hash(idx*2.22))
+    k = math.rad(deg) / chunkLen
+    k = math.min(k, maxK*0.5)
+    if turnType == 2 then k = -k end
+  elseif turnType == 3 then
+    -- S: первый полуучасток влево, второй вправо
+    local deg = lerp(18, 40, hash(idx*4.44))
+    k = math.rad(deg) / (chunkLen*0.5)
+    k = math.min(k, maxK*0.7)
+    if sInside > chunkLen*0.5 then k = -k end
+    if hash(idx*6.66) > 0.5 then k = -k end
+  else
+    -- шпилька: до 75°, но радиус не ниже minTurnRadius
+    local deg = lerp(60, 75, hash(idx*8.88))
+    k = math.rad(deg) / chunkLen
+    k = math.min(k, maxK)
+    if hash(idx*8.88) > 0.5 then k = -k end
+  end
+  return k
+end
+
+-- Продвинуть курсор на ds (всегда вперёд в его собственной системе).
+-- dirSign = 1 для переднего пути, -1 для заднего (хранится знак s).
+local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnType)
+  local k = curvatureAt(turnType, chunkLen, idx, sInside)
+  cursor.heading = cursor.heading + k*ds
+
+  -- Жёсткое «без разворота»: курс не уходит от своего старта больше ±75°.
+  -- Это гарантирует, что дорога не замыкается в петлю и не идёт поперёк себя.
+  local dev = cursor.heading - (dirSign > 0 and 0 or math.pi)
+  local maxDev = math.rad(75)
+  if dev > maxDev then cursor.heading = math.pi*(dirSign>0 and 0 or 1) + maxDev end
+  if dev < -maxDev then cursor.heading = math.pi*(dirSign>0 and 0 or 1) - maxDev end
+
+  -- высота: два шума
+  local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
+  local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
+  local desiredZ = 40
+    + amp*smoothNoise(cursor.s, freqScale, 3)
+    + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7)
+
+  local maxGrade = SETTINGS.maxGradePercent/100
+  local rawGrade = (desiredZ - cursor.z)/math.max(ds,0.001)
+  rawGrade = clamp(rawGrade, -maxGrade, maxGrade)
+  local maxDelta = math.max(0.0004, maxGrade*ds/150)
+  cursor.grade = clamp(rawGrade, cursor.grade-maxDelta, cursor.grade+maxDelta)
+  cursor.grade = clamp(cursor.grade, -maxGrade, maxGrade)
+  cursor.z = cursor.z + cursor.grade*ds
+
+  cursor.x = cursor.x + math.sin(cursor.heading)*ds
+  cursor.y = cursor.y + math.cos(cursor.heading)*ds
+  cursor.s = cursor.s + ds
+end
+
+-- Достроить точки пути вперёд до s = upTo (upTo > 0)
+local function ensurePath(upTo)
+  if not cursorF then return end
+  while pathMax < upTo do
+    local sNew = pathMax + 1
+    local k = 0
+    while true do
+      ensureFwdChunk(k)
+      if sNew < fwdBounds[k+2] then break end
+      k = k + 1
+    end
+    local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+    local chunkLen = s1 - s0
+    local tt = pickTurnType(k, chunkLen, 1)
+    advanceCursor(cursorF, 1.0, 1, k, chunkLen, sNew - s0, tt)
+    pathMax = sNew
+    pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
+      cursorF.x, cursorF.y, cursorF.z, cursorF.heading, cursorF.grade
+  end
+end
+
+-- Достроить точки пути назад до s = upTo (upTo < 0)
+local function ensurePathBack(upTo)
+  if not cursorB then return end
+  while pathMin > upTo do
+    local sNew = pathMin - 1
+    local k = 0
+    while true do
+      ensureBwdChunk(k)
+      if sNew > bwdBounds[k+2] then break end
+      k = k + 1
+    end
+    local sNeg, sPos = bwdBounds[k+2], bwdBounds[k+1]
+    local chunkLen = sPos - sNeg
+    local tt = pickTurnType(k, chunkLen, -1)
+    advanceCursor(cursorB, 1.0, -1, k, chunkLen, sPos - sNew, tt)
+    pathMin = sNew
+    pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
+      cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
+  end
+end
+
+-- ============================================================
+-- МЕШИ
+-- ============================================================
+local function newMesh(material)
+  return {verts={}, uvs={}, normals={}, faces={}, material=material, count=0}
+end
+
+local function addVertex(mesh, p, u, v, n)
+  local id = mesh.count
+  mesh.verts[id+1] = {x=p.x, y=p.y, z=p.z}
+  mesh.uvs[id+1]   = {u=u, v=v}
+  mesh.normals[id+1] = {x=n.x, y=n.y, z=n.z}
+  mesh.count = id+1
+  return id
+end
+
+local function tri(mesh, a,b,c)
+  local n = #mesh.faces
+  mesh.faces[n+1] = {v=a,u=a,n=a}
+  mesh.faces[n+2] = {v=b,u=b,n=b}
+  mesh.faces[n+3] = {v=c,u=c,n=c}
+end
+
+-- Фрейм сечения: right/up в точке
+local function frameAt(p)
+  local h = p.heading or 0
+  local fx, fy, fz = math.sin(h), math.cos(h), p.grade or 0
+  local fl = math.sqrt(fx*fx+fy*fy+fz*fz); if fl < 1e-4 then fl = 1 end
+  fx, fy, fz = fx/fl, fy/fl, fz/fl
+  local horiz = math.sqrt(fx*fx+fy*fy); if horiz < 1e-4 then horiz = 1 end
+  local rx, ry = fy/horiz, -fx/horiz
+  local ux, uy, uz = ry*fz, -rx*fz, horiz
+  local ul = math.sqrt(ux*ux+uy*uy+uz*uz); if ul < 1e-4 then ul = 1 end
+  ux,uy,uz = ux/ul, uy/ul, uz/ul
+  local bank = p.bank or 0
+  local cb, sb = math.cos(bank), math.sin(bank)
+  local right = {x=rx*cb+ux*sb, y=ry*cb+uy*sb, z=uz*sb}
+  local up    = {x=ux*cb-rx*sb, y=uy*cb-ry*sb, z=uz*cb}
+  return right, up
+end
+
+local function offsetPoint(p, right, up, off, lift)
+  return {
+    x = p.x + right.x*off + up.x*(lift or 0),
+    y = p.y + right.y*off + up.y*(lift or 0),
+    z = p.z + right.z*off + up.z*(lift or 0),
+  }
+end
+
+-- Полотно дороги: две полосы по краям, winding (a,c,b),(b,c,d)
+local function meshForRoad(samples, material)
+  local mesh = newMesh(material)
+  local half = SETTINGS.roadWidth*0.5
+  local rows = {}
+  for i, p in ipairs(samples) do
+    local right, up = frameAt(p)
+    rows[i] = {
+      l = offsetPoint(p, right, up, -half, 0),
+      r = offsetPoint(p, right, up,  half, 0),
+      n = up, s = p.s, p = p,
+    }
+  end
+  for i = 1, #rows-1 do
+    local a, b = rows[i], rows[i+1]
+    local i0 = addVertex(mesh, a.l, 0, a.s/12, a.n)
+    local i1 = addVertex(mesh, a.r, 1, a.s/12, a.n)
+    local i2 = addVertex(mesh, b.r, 1, b.s/12, b.n)
+    local i3 = addVertex(mesh, b.l, 0, b.s/12, b.n)
+    tri(mesh, i0, i2, i1)
+    tri(mesh, i0, i3, i2)
+  end
+  return mesh
+end
+
+-- Газон по краям (две ленты)
+local function meshForGrass(samples, side, material)
+  local mesh = newMesh(material)
+  local half = SETTINGS.roadWidth*0.5
+  local outer = half + SETTINGS.grassWidth
+  local rows = {}
+  for i, p in ipairs(samples) do
+    local right, up = frameAt(p)
+    rows[i] = {
+      a = offsetPoint(p, right, up, side*half, 0.02),
+      b = offsetPoint(p, right, up, side*outer, -0.4), -- газон чуть ниже/под уклон
+      n = up, s = p.s,
+    }
+  end
+  for i = 1, #rows-1 do
+    local A, B = rows[i], rows[i+1]
+    local i0 = addVertex(mesh, A.a, 0, A.s/8, A.n)
+    local i1 = addVertex(mesh, A.b, 1, A.s/8, A.n)
+    local i2 = addVertex(mesh, B.b, 1, B.s/8, B.n)
+    local i3 = addVertex(mesh, B.a, 0, B.s/8, B.n)
+    tri(mesh, i0, i2, i1)
+    tri(mesh, i0, i3, i2)
+  end
+  return mesh
+end
+
+-- Простой "столб-дерево": конус из 6 граней (билборд позже)
+local function meshForTrees(samples, side, density, idx)
+  local mesh = newMesh("level69_tree")
+  local half = SETTINGS.roadWidth*0.5
+  local spacing = lerp(30.0, 6.0, density/10)
+  local target = lerp(0.0, 1.0, density/10)
+  local count = 0
+  local s = samples[1].s
+  local sEnd = samples[#samples].s
+  while s < sEnd do
+    local r = hash(idx*97.3 + s*0.77)
+    if r < target then
+      -- позиция: на газоне, со стороны side
+      local p = nil
+      for i = 1, #samples-1 do
+        if s >= samples[i].s and s <= samples[i+1].s then
+          local t = (s - samples[i].s)/math.max(samples[i+1].s - samples[i].s, 0.001)
+          p = {
+            x = lerp(samples[i].x, samples[i+1].x, t),
+            y = lerp(samples[i].y, samples[i+1].y, t),
+            z = lerp(samples[i].z, samples[i+1].z, t),
+            heading = samples[i].heading, grade = samples[i].grade or 0,
+            bank = samples[i].bank or 0, s = s,
+          }
+          break
+        end
+      end
+      if p then
+        local right, up = frameAt(p)
+        local off = side*(half + 3.0 + hash(idx*3.3+s)*4.0)
+        local base = offsetPoint(p, right, up, off, -0.3)
+        local h = 7.0 + hash(idx*5.1+s)*8.0
+        local rw = 1.6 + hash(idx*7.7+s)*1.4
+        -- конус: 6 сторон
+        local sides = 6
+        local top = {x=base.x, y=base.y, z=base.z+h}
+        local ring = {}
+        for k = 0, sides-1 do
+          local ang = 2*math.pi*k/sides
+          ring[k+1] = {x=base.x+math.cos(ang)*rw, y=base.y+math.sin(ang)*rw, z=base.z}
+        end
+        local nTop = {x=0,y=0,z=1}
+        local iTop = addVertex(mesh, top, 0.5, 1, nTop)
+        for k = 1, sides do
+          local a = ring[k]
+          local b = ring[k%sides+1]
+          local na = {x=(a.x-base.x)/rw, y=(a.y-base.y)/rw, z=0.3}
+          local nb = {x=(b.x-base.x)/rw, y=(b.y-base.y)/rw, z=0.3}
+          local ia = addVertex(mesh, a, 0, 0, na)
+          local ib = addVertex(mesh, b, 1, 0, nb)
+          tri(mesh, ia, ib, iTop)
+        end
+        count = count + 1
+      end
+    end
+    s = s + spacing
+  end
+  if count == 0 then return nil end
+  return mesh
+end
+
+-- ============================================================
+-- ЧАНКИ
+-- ============================================================
+local function spawnObject(name)
+  local obj = createObject("ProceduralMesh")
+  obj:setPosition(vec3(0,0,0))
+  obj.canSave = false
+  obj:registerObject(name)
+  scenetree.MissionGroup:add(obj.obj)
+  return obj
+end
+
+-- Сэмплируем участок пути [s0, s1] с шагом SETTINGS.meshStep
+local function samplePath(s0, s1)
+  local out = {}
+  local s = s0
+  while s < s1 - 0.001 do
+    out[#out+1] = { s = s, x = pathX[s], y = pathY[s], z = pathZ[s], heading = pathH[s], grade = pathG[s] }
+    s = s + SETTINGS.meshStep
+  end
+  out[#out+1] = { s = s1, x = pathX[s1], y = pathY[s1], z = pathZ[s1], heading = pathH[s1], grade = pathG[s1] }
+  return out
+end
+
+-- ============================================================
+-- ЧАНКИ
+-- ============================================================
+local function spawnObject(name)
+  local obj = createObject("ProceduralMesh")
+  obj:setPosition(vec3(0,0,0))
+  obj.canSave = false
+  obj:registerObject(name)
+  scenetree.MissionGroup:add(obj.obj)
+  return obj
+end
+
+
+
+-- ============================================================
+-- СОЗДАНИЕ/УДАЛЕНИЕ ЧАНКОВ
+-- ============================================================
+local function buildChunk(index, s0, s1)
+  if chunks[index] then return end
+  ensurePath(s1)
+  ensurePathBack(s0)
+  local samples = samplePath(s0, s1)
+  if #samples < 2 then return end
+
+  local obj = spawnObject("level69_chunk_"..tostring(index))
+  local meshes = {}
+
+  local road = meshForRoad(samples, "level69_asphalt")
+  meshes[#meshes+1] = road
+
+  -- газон по обе стороны, если tris позволяют
+  local grassL = meshForGrass(samples, -1, "level69_grass")
+  local grassR = meshForGrass(samples,  1, "level69_grass")
+  meshes[#meshes+1] = grassL
+  meshes[#meshes+1] = grassR
+
+  -- деревья (опционально)
+  if SETTINGS.treeDensity > 0 then
+    local t1 = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
+    local t2 = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
+    if t1 then meshes[#meshes+1] = t1 end
+    if t2 then meshes[#meshes+1] = t2 end
+  end
+
+  obj:createMesh(meshes)
+  chunks[index] = { object = obj, s0 = s0, s1 = s1 }
+  collisionDirty = true
+end
+
+local function deleteChunk(index)
+  local c = chunks[index]
+  if not c then return end
+  if c.object then c.object:delete() end
+  chunks[index] = nil
+  collisionDirty = true
+end
+
+-- ============================================================
+-- ПОТОКОВАЯ ГЕНЕРАЦИЯ
+-- ============================================================
+local function playerS()
+  local veh = be and be:getPlayerVehicle(0)
+  if not veh then return 0 end
+  local pos = veh:getPosition()
+  local best, bestD = 0, math.huge
+  local lo = math.max(pathMin, -3000)
+  local hi = math.min(pathMax, 3000)
+  for sv = lo, hi, 2 do
+    local dx, dy, dz = pos.x - pathX[sv], pos.y - pathY[sv], (pos.z - pathZ[sv])*0.2
+    local d = dx*dx + dy*dy + dz*dz
+    if d < bestD then bestD, best = d, sv end
+  end
+  return best
+end
+
+-- Найти чанк по s (индекс: >=0 вперёд, <0 назад)
+local function chunkIndexAt(sv)
+  if sv >= 0 then
+    local k = 0
+    while true do
+      ensureFwdChunk(k)
+      if sv < fwdBounds[k+2] then return k end
+      k = k + 1
+    end
+  else
+    local k = 0
+    while true do
+      ensureBwdChunk(k)
+      if sv > bwdBounds[k+2] then return -k-1 end
+      k = k + 1
+    end
+  end
+end
+
+local function chunkRange(i)
+  if i >= 0 then
+    ensureFwdChunk(i)
+    return fwdBounds[i+1], fwdBounds[i+2]
+  else
+    local k = -i-1
+    ensureBwdChunk(k)
+    return bwdBounds[k+2], bwdBounds[k+1]
+  end
+end
+
+local function streamAndTrim()
+  local s = playerS()
+
+  -- цель: покрыть [s - behind, s + ahead] по расстоянию, а не по числу чанков
+  local behindDist = SETTINGS.chunksBehind * SETTINGS.baseChunkLength
+  local aheadDist  = SETTINGS.chunksAhead  * SETTINGS.baseChunkLength
+  local wantLo, wantHi = s - behindDist, s + aheadDist
+
+  -- построить недостающие чанки, покрывающие диапазон (по одному за вызов)
+  local i = chunkIndexAt(wantLo)
+  while true do
+    local s0, s1 = chunkRange(i)
+    if s0 > wantHi then break end
+    if not chunks[i] and s1 > wantLo and s0 <= wantHi then
+      buildChunk(i, s0, s1)
+      if be and be.reloadCollision ~= nil then be:reloadCollision() end
+      return
+    end
+    i = i + 1
+    if i > 200 then break end
+  end
+
+  -- удалить чанки вне диапазона
+  for i, c in pairs(chunks) do
+    local s0, s1 = chunkRange(i)
+    if s1 < wantLo - SETTINGS.baseChunkLength or s0 > wantHi + SETTINGS.baseChunkLength then
+      deleteChunk(i)
+    end
+  end
+end
+
+-- ============================================================
+-- СТАРТ
+-- ============================================================
+local function rebuild()
+  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
+  chunks = {}
+  pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+  fwdBounds = {0}; bwdBounds = {0}
+  pathMin, pathMax = 0, 0
+  cursorF = newCursor(0)
+  cursorB = newCursor(math.pi)
+  pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,40,0,0
+  active = true
+
+  local half = SETTINGS.spawnHalfLength
+  ensurePath(half)
+  ensurePathBack(-half)
+
+  -- чанки вперёд
+  local k = 0
+  while true do
+    ensureFwdChunk(k)
+    local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+    if s0 >= half then break end
+    buildChunk(k, s0, s1)
+    k = k + 1
+  end
+  -- чанки назад
+  k = 0
+  while true do
+    ensureBwdChunk(k)
+    local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
+    if s1 <= -half then break end
+    buildChunk(-k-1, s0, s1)
+    k = k + 1
+  end
+  if be and be.reloadCollision ~= nil then be:reloadCollision() end
+  collisionDirty = false
+end
+
+-- ============================================================
+-- GUI
+-- ============================================================
+local function sliderFloat(key, label, minV, maxV)
+  local ptr = im.FloatPtr(SETTINGS[key])
+  local changed = im.SliderFloat(label, ptr, minV, maxV)
+  if changed then
+    SETTINGS[key] = clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)
+    settingsDirty = true; settingsChangedAt = os.clock()
+  end
+end
+
+local function sliderInt(key, label, minV, maxV)
+  local ptr = im.IntPtr(SETTINGS[key])
+  local changed = im.SliderInt(label, ptr, minV, maxV)
+  if changed then
+    SETTINGS[key] = math.floor(clamp(tonumber(ptr[0]) or SETTINGS[key], minV, maxV)+0.5)
+    settingsDirty = true; settingsChangedAt = os.clock()
+  end
+end
+
+local function renderSettingsContents()
+  im.Text("level-69: бесконечная дорога. Жми R — новая трасса.")
+  im.Separator()
+  im.Text("СЛОЖНОСТЬ")
+  sliderInt("noise", "Шум (0..10)", 0, 10)
+  sliderInt("insanity", "Бешенство (0..10)", 0, 10)
+  sliderInt("hillHeight", "Высота холмов (0..10)", 0, 10)
+  sliderInt("hillFrequency", "Частота холмов (0..10)", 0, 10)
+  im.Separator()
+  im.Text("ДОРОГА")
+  sliderFloat("roadWidth", "Ширина дороги (м)", 8, 16)
+  sliderFloat("grassWidth", "Газон по краям (м)", 10, 60)
+  im.Separator()
+  im.Text("МИР")
+  sliderInt("treeDensity", "Плотность деревьев (0..10)", 0, 10)
+  sliderFloat("fogVisibility", "Туман: видимость (м)", 100, 2000)
+  sliderFloat("timeOfDay", "Время суток (час)", 0, 24)
+  im.Separator()
+  im.Text("ПОТОК")
+  sliderInt("chunksAhead", "Чанков вперёд", 2, 16)
+  sliderInt("chunksBehind", "Чанков назад", 0, 8)
+  if im.Button("Новая трасса (R)") then M.regenerate(math.random(1,2147483646)) end
+end
+
+local function renderSettings()
+  if not im then return end -- offline/headless safety
+  im.SetNextWindowSize(im.ImVec2(380, 520), im.Cond_FirstUseEver)
+  im.Begin("level-69 — настройки", nil, im.WindowFlags_AlwaysAutoResize)
+  local ok, err = pcall(renderSettingsContents)
+  im.End()
+  if not ok and err ~= lastSettingsUiError then
+    lastSettingsUiError = err
+    log("E","level69UI",tostring(err))
+  elseif ok then
+    lastSettingsUiError = nil
+  end
+end
+
+-- ============================================================
+-- ЖИЗНЕННЫЙ ЦИКЛ
+-- ============================================================
+local autoStartTried = false
+local function update(dtReal, dtSim, dtRaw)
+  if not active then
+    -- страховка: если хуки миссии не сработали, но мы на своём уровне — стартуем
+    if not autoStartTried then
+      autoStartTried = true
+      local ok, name = pcall(function() return getMissionFilename and getMissionFilename() or "" end)
+      if ok and type(name) == "string" and string.find(string.lower(name), "level_69", 1, true) then
+        M.start()
+      end
+    end
+    return
+  end
+  local now = os.clock()
+  if now - lastBuildTime >= 0.15 then
+    lastBuildTime = now
+    streamAndTrim()
+  end
+  if settingsDirty and now - settingsChangedAt >= 0.6 then
+    settingsDirty = false
+    rebuild()
+  end
+  renderSettings()
+end
+
+function M.onExtensionLoaded()
+  log("I","level69","GE extension loaded")
+end
+
+function M.setupEnvironment()
+  -- время суток и туман — попытка через scenetree
+  local tod = scenetree.findObject("tod")
+  if tod then
+    tod.startTime = SETTINGS.timeOfDay/24
+    tod.time = SETTINGS.timeOfDay/24
+  end
+  local li = scenetree.findObject("theLevelInfo")
+  if li then
+    -- видимость 500м → fogDensity подобрать позже в игре
+    li.fogDensity = 0.0009
+    li.visibleDistance = math.max(SETTINGS.fogVisibility*2, 2000)
+  end
+end
+
+function M.start()
+  if active and next(chunks) then return true end
+  if not scenetree or not scenetree.MissionGroup then
+    log("E","level69","MissionGroup not found")
+    return false
+  end
+  M.setupEnvironment()
+  rebuild()
+  local n = 0; for _ in pairs(chunks) do n = n + 1 end
+  log("I","level69","started; chunks="..tostring(n))
+  return true
+end
+
+function M.stop()
+  active = false
+  for _, c in pairs(chunks) do if c.object then c.object:delete() end end
+  chunks = {}
+  if be and be.reloadCollision and be.reloadCollision ~= nil then be:reloadCollision() end
+end
+
+function M.regenerate(seed)
+  if type(seed) == "number" then SETTINGS.seed = math.floor(seed) end
+  if active then rebuild() end
+end
+
+function M.getSettings()
+  local out = {}
+  for k,v in pairs(SETTINGS) do out[k]=v end
+  return out
+end
+
+function M.onClientPostStartMission(levelPath)
+  if levelPath and string.find(string.lower(levelPath), "level_69", 1, true) then
+    M.start()
+  end
+end
+
+function M.onVehicleResetted(vehicleId)
+  if active then M.regenerate(math.random(1,2147483646)) end
+end
+
+function M.onVehicleSpawned(vehicleId)
+  if active and not next(chunks) then rebuild() end
+end
+
+function M.onClientEndMission() M.stop() end
+
+M.onUpdate = update
+return M

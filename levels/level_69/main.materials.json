@@ -1,0 +1,35 @@
+{
+  "level69_asphalt": {
+    "name": "level69_asphalt",
+    "mapTo": "level69_asphalt",
+    "class": "Material",
+    "groundType": "ASPHALT",
+    "Stages": [
+      { "baseColorFactor": [0.23,0.24,0.26,1], "roughnessFactor": 0.9, "metallicFactor": 0 },
+      { }, { }, { }
+    ],
+    "materialTag0": "beamng", "materialTag1": "RoadAndPath", "version": 1.5
+  },
+  "level69_grass": {
+    "name": "level69_grass",
+    "mapTo": "level69_grass",
+    "class": "Material",
+    "groundType": "GRASS",
+    "Stages": [
+      { "baseColorFactor": [0.17,0.26,0.12,1], "roughnessFactor": 0.95, "metallicFactor": 0 },
+      { }, { }, { }
+    ],
+    "materialTag0": "beamng", "materialTag1": "Terrain", "version": 1.5
+  },
+  "level69_tree": {
+    "name": "level69_tree",
+    "mapTo": "level69_tree",
+    "class": "Material",
+    "groundType": "GRASS",
+    "Stages": [
+      { "baseColorFactor": [0.09,0.15,0.07,1], "roughnessFactor": 1.0, "metallicFactor": 0 },
+      { }, { }, { }
+    ],
+    "materialTag0": "beamng", "materialTag1": "Vegetation", "version": 1.5
+  }
+}

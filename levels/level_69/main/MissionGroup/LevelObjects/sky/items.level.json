@@ -1,0 +1,1 @@
+{"name":"sunsky","class":"ScatterSky","__parent":"sky","position":[0,0,0],"ambientScale":[0.5,0.5,0.55,1],"azimuth":225,"colorize":[0.35,0.4,0.55,1],"elevation":25,"flareScale":1,"fogScale":[0.4,0.45,0.55,1],"moonScale":0.03,"nightColor":[1,0.89,0.78,1],"shadowDistance":1600,"shadowSoftness":0.3,"skyBrightness":32,"sunScale":[1,0.85,0.7,1]}
