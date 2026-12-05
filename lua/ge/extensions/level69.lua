@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.5"
+local MOD_VERSION = "0.4.6"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -207,6 +207,11 @@ local function newCursor(heading)
 end
 
 -- Кривизна (рад/м) на текущем участке. turnType: 0 прямо, 1 лево, 2 право, 3 S, 4 шпилька
+-- Длина зоны сглаживания на стыках чанков (м).
+-- Раньше кривизна на границе менялась скачком (k -> 0 или k -> -k),
+-- из-за чего стык чанков выглядел как резкий угол.
+local BOUNDARY_BLEND = 30.0
+
 local function curvatureAt(turnType, chunkLen, idx, sInside)
   local maxK = 1.0 / SETTINGS.minTurnRadius
   if turnType == 0 then return 0 end
@@ -229,6 +234,15 @@ local function curvatureAt(turnType, chunkLen, idx, sInside)
     k = math.rad(deg) / chunkLen
     k = math.min(k, maxK)
     if hash(idx*8.88) > 0.5 then k = -k end
+  end
+  -- СГЛАЖИВАНИЕ СТЫКОВ: кривизна плавно нарастает от 0 в начале чанка и
+  -- плавно уходит в 0 в конце. На границе с соседним чанком k = 0 с обеих
+  -- сторон -> стык без излома, дорога не "ломается" углом.
+  local bl = math.min(BOUNDARY_BLEND, chunkLen*0.35)
+  if bl > 0.5 then
+    local wIn  = smooth01(clamp(sInside / bl, 0, 1))
+    local wOut = smooth01(clamp((chunkLen - sInside) / bl, 0, 1))
+    k = k * wIn * wOut
   end
   return k
 end
@@ -392,9 +406,12 @@ end
 -- Единый мировой фрейм сечения: тангент из соседних точек, right = (ty,-tx).
 -- Не зависит от heading, поэтому вперёд и назад строятся одинаково.
 local function makeFrameFn(samples)
+  local n = #samples
   return function(i)
+    -- центральная разность; на торцах работают сэмплы-фантомы (см. samplePath),
+    -- поэтому тангент у края такой же точный, как в середине
     local a = samples[math.max(1, i-1)]
-    local b = samples[math.min(#samples, i+1)]
+    local b = samples[math.min(n, i+1)]
     local tx, ty = b.x - a.x, b.y - a.y
     local l = math.sqrt(tx*tx + ty*ty)
     if l < 1e-6 then tx, ty, l = 0, 1, 1 end
@@ -410,12 +427,22 @@ end
 -- Лента по профилю. uMode:
 --   "strip"    — U идёт ПОПЕРЁК (0..1 по ширине профиля)
 --   "along"    — U вдоль дороги (тайлы), V поперёк
-local function buildRibbon(samples, offsets, material, uMode)
+local function buildRibbon(samples, offsets, material, uMode, samplesFull)
   local mesh = newMesh(material)
-  local frame = makeFrameFn(samples)
+  -- тангенты считаем по ПОЛНОМУ массиву (с фантомами), чтобы торцы совпадали
+  local frameSrc = samplesFull or samples
+  -- карта: индекс настоящего сэмпла -> индекс во фрейм-массиве
+  local frame = makeFrameFn(frameSrc)
+  local frameIdx = {}
+  do
+    local j = 1
+    for i, p in ipairs(frameSrc) do
+      if not p.phantom then frameIdx[j] = i; j = j + 1 end
+    end
+  end
   local rows = {}
   for i, p in ipairs(samples) do
-    local right, up = frame(i)
+    local right, up = frame(frameIdx[i] or i)
     local pts = {}
     for j, o in ipairs(offsets) do
       pts[j] = offsetPoint(p, right, up, o.off, o.dz)
@@ -448,17 +475,45 @@ local function buildRibbon(samples, offsets, material, uMode)
   return mesh
 end
 
--- АСФАЛЬТ: 9 м, корона 6 см, UV поперёк (текстура road_basecolor)
-local function meshForRoad(samples, material)
+-- АСФАЛЬТ: 9 м = ДВЕ ПОЛОСЫ ПО 4.5 м, 1:1 КАК В POTATO FOREST.
+-- В road_mask.png линии лежат на u=0.0157 / 0.3894 (пунктир) / 0.7632 (сплошная),
+-- а в PF полоса натянута ровно на 0.3894..0.7632 (замерено: это 4.5 м в мире).
+-- Значит КАЖДАЯ полоса имеет: ПУНКТИР на внутреннем крае (осевая),
+-- СПЛОШНУЮ на внешнем (кромка). Левая полоса = зеркально.
+-- Раньше тянули одну UV на все 9 м -> правая сплошная уезжала на 76% ширины
+-- вместо кромки, и справа дорога казалась «без линии».
+local ROAD_U_IN  = 0.3894   -- пунктир (осевая линия)
+local ROAD_U_OUT = 0.7632   -- сплошная (кромка асфальта)
+local function meshForRoad(samples, material, sAll)
   local h = PROFILE.asphaltHalf
-  local offs = {}
-  for j = 0, 4 do
-    local t = j/4
-    local off = -h + 2*h*t
-    local dz = PROFILE.crownRise * (1 - math.abs(t*2-1))
-    offs[#offs+1] = { off = off, dz = dz, u = t }
+  local meshes = {}
+  for lane = -1, 1, 2 do
+    local offs = {}
+    for j = 0, 6 do
+      local t = j/6
+      local off = lane*h*t            -- от 0 (ось) до lane*h (кромка)
+      local dz = PROFILE.crownRise * (1 - t)   -- корона: к центру выше
+      -- левая полоса зеркальна: у оси пунктир, у кромки сплошная
+      local uu = ROAD_U_IN + (ROAD_U_OUT - ROAD_U_IN)*t
+      offs[#offs+1] = { off = off, dz = dz, u = uu }
+    end
+    meshes[#meshes+1] = buildRibbon(samples, offs, material, "strip", sAll)
   end
-  return buildRibbon(samples, offs, material, "strip")
+  -- склеиваем две полосы в один сабмеш
+  local merged = newMesh(material)
+  local base = 0
+  for _, m in ipairs(meshes) do
+    for k = 1, #m.verts do
+      merged.verts[#merged.verts+1]   = m.verts[k]
+      merged.uvs[#merged.uvs+1]       = m.uvs[k]
+      merged.normals[#merged.normals+1] = m.normals[k]
+    end
+    for _, f in ipairs(m.faces) do
+      merged.faces[#merged.faces+1] = {v=f.v+base, u=f.u+base, n=f.n+base}
+    end
+    base = base + #m.verts
+  end
+  return merged
 end
 
 -- ОБОЧИНА: 2.5 м, падение 0.30 м.
@@ -466,20 +521,24 @@ end
 --   V идёт ПОПЕРЁК: V=0.01 у асфальта (земля/гравий, чёрная зона маски)
 --                    V=1.0 у травы (белая зона)
 --   U идёт ВДОЛЬ дороги тайлами ~9.7 м (маска повторяется, не растягивается)
-local function meshForShoulder(samples, side, material)
+local function meshForShoulder(samples, side, material, sAll)
   local h = PROFILE.asphaltHalf
   local w = PROFILE.shoulderW
+  -- ВАЖНО: V=0.02 в маске edge_mask — это ВЕРХ картинки = тёмная зона = ЗЕМЛЯ/гравий.
+  -- (в маске alpha растёт сверху вниз: y=0 чёрный -> y=1 белый; материал с opacityMap
+  -- берёт белое как «показать слой», значит белое = трава, чёрное = земля)
+  -- Ставили V=0.01 у асфальта и получали ТРАВУ у асфальта — цвет был перевёрнут.
   local offs = {
-    { off = side*h,           dz = 0.0,                      u = 0.01 },  -- у асфальта: земля
+    { off = side*h,           dz = 0.0,                      u = 0.98 },  -- у асфальта: ЗЕМЛЯ/гравий
     { off = side*(h + w*0.5), dz = -PROFILE.shoulderDrop*0.5, u = 0.50 },
-    { off = side*(h + w),     dz = -PROFILE.shoulderDrop,      u = 1.00 },  -- наружу: трава
+    { off = side*(h + w),     dz = -PROFILE.shoulderDrop,      u = 0.02 },  -- наружу: ТРАВА
   }
   -- uMode="along": U = s/tile, V = offsets[].u  (та же раскладка, что в PF)
-  return buildRibbon(samples, offs, material, "along")
+  return buildRibbon(samples, offs, material, "along", sAll)
 end
 
 -- ПЛОСКАЯ ТРАВА: 20 м, потом "юбка" вниз далеко за лесом
-local function meshForGrass(samples, side, material)
+local function meshForGrass(samples, side, material, sAll)
   local h = PROFILE.asphaltHalf
   local o0 = h + PROFILE.shoulderW
   local offs = {
@@ -488,7 +547,7 @@ local function meshForGrass(samples, side, material)
     { off = side*(o0 + PROFILE.flatGrassW),      dz = -PROFILE.shoulderDrop, u = 1.0 },
     { off = side*(o0 + PROFILE.flatGrassW + 25), dz = -PROFILE.shoulderDrop - 8, u = 1.5 },
   }
-  return buildRibbon(samples, offs, material, "strip")
+  return buildRibbon(samples, offs, material, "strip", sAll)
 end
 
 -- ДЕРЕВО POTATO FOREST — ЭТАЛОННАЯ ГЕОМЕТРИЯ (не тронута, 1:1 из DAE).
@@ -562,24 +621,26 @@ local function meshForTrees(samples, side, density, idx)
       local P = samples[wi]
       local right, up = frame(wi)
 
-      -- ряд 0..4: 10, 14, 18, 22, 26 м от оси (обочина кончается на 7.0)
+      -- ряд 0..4: 9, 12, 15, 18, 21 м от оси (обочина кончается на 7.0)
+      -- Юзер заметил, что деревья ушли вглубь — подтягиваем лес к дороге:
+      -- 2 м травы за обочиной (было 3), шаг между рядами 3 м (было 4).
       local row = math.floor(hash(idx*3.3+s+side)*5)
       local rowT = row/4
-      local dist = treeline + 3.0 + row*4.0
+      local distFromRoad = treeline + 2.0 + row*3.0
       -- ТРЕБОВАНИЕ: ближе к дороге — мельче. Крона (0.16H) не должна
-      -- доставать до обочины: dist - 0.16*h >= treeline + 0.5
-      local maxH = (dist - treeline - 0.5) / 0.16
+      -- доставать до обочины: distFromRoad - 0.16*h >= treeline + 0.5
+      local maxH = (distFromRoad - treeline - 0.4) / 0.16
       local hgt = lerp(5.0 + hash(idx*5.1+s)*9.0,     -- 5..14 у дороги
                        15.0 + hash(idx*5.1+s)*15.0,   -- 15..30 у стены
                        rowT)
       if hgt > maxH then hgt = math.max(5.0, maxH) end
-      local off = side*dist
+      local off = side*distFromRoad
 
       local base = offsetPoint(P, right, up, off, -PROFILE.shoulderDrop)
       local yaw = hash(idx*9.9+s)*6.2831
 
-      local dist = camS and math.abs(s - camS) or 0
-      if dist < lodDist then
+      local camDist = camS and math.abs(s - camS) or 0
+      if camDist < lodDist then
         addPFTree(mesh, base, yaw, hgt, up)
       else
         addTreeBillboard(mesh, base, yaw, hgt, hgt*0.42, up)
@@ -592,14 +653,48 @@ local function meshForTrees(samples, side, density, idx)
 end
 
 -- Сэмплируем участок пути [s0, s1] с шагом SETTINGS.meshStep
+-- ГЛАВНЫЙ ФИКС ШВОВ: pathX/pathY/pathZ индексируются ЦЕЛЫМИ s.
+-- Раньше сэмпл брал pathX[s] при дробном s (s0=37, шаг 6 -> s=43,49...)
+-- и Lua молча округлял ключ: pathX[42.99999] = nil либо брал чужую точку.
+-- Теперь интерполируем между двумя целыми s — последний сэмпл чанка и первый
+-- сэмпл следующего встают в ОДНУ точку, шва нет.
+local function pathAt(st)
+  local s0 = math.floor(st); local s1 = s0 + 1
+  if pathX[s1] == nil then return pathX[s0], pathY[s0], pathZ[s0], pathH[s0], pathG[s0] end
+  local t = st - s0
+  return lerp(pathX[s0], pathX[s1], t),
+         lerp(pathY[s0], pathY[s1], t),
+         lerp(pathZ[s0], pathZ[s1], t),
+         lerp(pathH[s0], pathH[s1], t),
+         lerp(pathG[s0], pathG[s1], t)
+end
+
+-- Возвращает СЕТКУ чанка + по одному сэмплу-«фантому» за каждой границей.
+-- Фантомы нужны ТОЛЬКО для расчёта тангентов на торцах: без них нормаль
+-- крайнего ряда считалась по односторонней разности, у соседнего чанка —
+-- по другой, и на стыке появлялся светлый шов.
 local function samplePath(s0, s1)
   local out = {}
-  local s = s0
-  while s < s1 - 0.001 do
-    out[#out+1] = { s = s, x = pathX[s], y = pathY[s], z = pathZ[s], heading = pathH[s], grade = pathG[s] }
-    s = s + SETTINGS.meshStep
+  local step = SETTINGS.meshStep
+  local nseg = math.max(1, math.ceil((s1 - s0) / step - 0.001))
+  local ds = (s1 - s0) / nseg
+  -- фантом перед началом
+  do
+    local st = clamp(s0 - ds, pathMin, pathMax)
+    local x, y, z, h, gd = pathAt(st)
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, phantom = true }
   end
-  out[#out+1] = { s = s1, x = pathX[s1], y = pathY[s1], z = pathZ[s1], heading = pathH[s1], grade = pathG[s1] }
+  for k = 0, nseg do
+    local st = s0 + ds * k
+    local x, y, z, h, gd = pathAt(st)
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd }
+  end
+  -- фантом после конца
+  do
+    local st = clamp(s1 + ds, pathMin, pathMax)
+    local x, y, z, h, gd = pathAt(st)
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, phantom = true }
+  end
   return out
 end
 
@@ -665,20 +760,30 @@ end
 -- ============================================================
 local function buildChunk(index, s0, s1)
   if chunks[index] then return end
-  ensurePath(s1)
-  ensurePathBack(s0)
-  local samples = samplePath(s0, s1)
+  -- запас за границы: соседние сэмплы для нормалей торцов должны существовать,
+  -- иначе нормаль последнего ряда одного чанка и первого ряда соседнего
+  -- считаются по-разному -> светлый шов на стыке
+  local pad = SETTINGS.meshStep * 2
+  ensurePath(s1 + pad)
+  ensurePathBack(s0 - pad)
+  local samplesAll = samplePath(s0, s1)
+  if #samplesAll < 2 then return end
+  -- в меш идут только настоящие ряды; фантомы остаются для расчёта тангентов
+  local samples = {}
+  for _, sp in ipairs(samplesAll) do
+    if not sp.phantom then samples[#samples+1] = sp end
+  end
   if #samples < 2 then return end
 
   local obj = spawnObject("level69_chunk_"..tostring(index))
   local meshes = {}
 
   -- профиль Potato Forest: асфальт 9м + обочины 2.2м + трава 9м с двух сторон
-  meshes[#meshes+1] = meshForRoad(samples, "level69_road")
-  meshes[#meshes+1] = meshForShoulder(samples, -1, "level69_edge")
-  meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge")
-  meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain")
-  meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain")
+  meshes[#meshes+1] = meshForRoad(samples, "level69_road", samplesAll)
+  meshes[#meshes+1] = meshForShoulder(samples, -1, "level69_edge", samplesAll)
+  meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge", samplesAll)
+  meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain", samplesAll)
+  meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain", samplesAll)
 
   obj:createMesh({ meshes })
   chunks[index] = { object = obj, s0 = s0, s1 = s1 }
@@ -876,7 +981,7 @@ local function renderSettingsContents()
   sliderInt("hillFrequency", "Частота холмов (0..10)", 0, 10)
   im.Separator()
   im.Text("ДОРОГА")
-  im.Text("Профиль как в Potato Forest (9 м + обочина 2.2 м)")
+  im.Text("Профиль как в Potato Forest (9 м + обочина 2.5 м с каждой стороны)")
   im.Separator()
   im.Text("МИР")
   sliderInt("treeDensity", "Плотность деревьев (0..10)", 0, 10)
