@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.3"
+local MOD_VERSION = "0.4.4"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -199,8 +199,11 @@ local pathMin, pathMax = 0, 0          -- диапазон s, для котор�
 local cursorF = nil                    -- вперёд: s = 0,1,2,...
 local cursorB = nil                    -- назад:  собственный курс, смотрит в -y
 
+local ROAD_BASE_Z = 15.0   -- выше невидимого ground plane движка (z=0)
+local ROAD_MIN_Z  = 5.0    -- дорога НИКОГДА не уходит под пол
+
 local function newCursor(heading)
-  return {x=0, y=0, z=1.5, heading=heading, grade=0, s=0}
+  return {x=0, y=0, z=ROAD_BASE_Z, heading=heading, grade=0, s=0}
 end
 
 -- Кривизна (рад/м) на текущем участке. turnType: 0 прямо, 1 лево, 2 право, 3 S, 4 шпилька
@@ -246,7 +249,7 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   -- высота: два шума
   local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
   local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
-  local desiredZ = 1.5
+  local desiredZ = ROAD_BASE_Z
     + amp*smoothNoise(cursor.s, freqScale, 3)
     + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7)
 
@@ -257,6 +260,7 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
   cursor.grade = clamp(rawGrade, cursor.grade-maxDelta, cursor.grade+maxDelta)
   cursor.grade = clamp(cursor.grade, -maxGrade, maxGrade)
   cursor.z = cursor.z + cursor.grade*ds
+  if cursor.z < ROAD_MIN_Z then cursor.z = ROAD_MIN_Z end
 
   cursor.x = cursor.x + math.sin(cursor.heading)*ds
   cursor.y = cursor.y + math.cos(cursor.heading)*ds
@@ -530,7 +534,8 @@ local function meshForTrees(samples, side, density, idx)
   if density <= 0 then return nil end
   local mesh = newMesh("level69_tree")
   local treeline = PROFILE.asphaltHalf + PROFILE.shoulderW
-  local spacing = lerp(22.0, 4.5, density/10)
+  -- в 4 раза гуще при базовой настройке (было 22..4.5)
+  local spacing = lerp(5.5, 1.2, density/10)
   local target = lerp(0.0, 1.0, density/10)
   local lodDist = SETTINGS.lodDistance or 120
 
@@ -571,7 +576,8 @@ local function meshForTrees(samples, side, density, idx)
         local off = side*(treeline + 2.3 + row*6.5)
         local gd = groundDropFor(off)
         local base = offsetPoint(p, right, up, off, gd - 0.15)
-        local hgt = 9.0 + hash(idx*5.1+s)*9.0
+        -- высота 5..30 м (как в реальном лесу: подрост + великаны)
+        local hgt = 5.0 + hash(idx*5.1+s)*25.0
         local scale = hgt / PF_TREE.H
 
         -- расстояние от начала чанка (грубая оценка для выбора LOD)
@@ -616,42 +622,47 @@ local function samplePath(s0, s1)
 end
 
 -- СТЕНА ЛЕСА (treewall): вертикальный занавес из текстуры TreeWall
--- (та самая "плоская стена" Potato Forest) — ставится за деревьями,
--- полностью закрывает горизонт, чтобы не было видно пустоты.
+-- UV: U вдоль дороги, V по высоте (V=0 вверху, V=1 внизу — текстура дерева
+-- в альбомной ориентации, поэтому тянем по горизонтали вдоль дороги).
 local function meshForTreeWall(samples, side)
   local mesh = newMesh("level69_treewall")
   local h = PROFILE.asphaltHalf
   local wallOff = h + PROFILE.shoulderW + PROFILE.flatGrassW - 2.0
-  local wallH = 26.0
-  local rows = {}
+  local wallH = 23.0        -- видимая высота 20 м + 3 м под землю
+  local tileLen = 20.0      -- длина одного тайла текстуры вдоль дороги
+
   local function worldTangent(i)
     local a = samples[math.max(1, i-1)]
     local b = samples[math.min(#samples, i+1)]
     local tx, ty = b.x-a.x, b.y-a.y
     local l = math.sqrt(tx*tx+ty*ty); if l < 1e-6 then tx,ty,l = 0,1,1 end
     tx, ty = tx/l, ty/l
-    return {x=ty, y=-tx, z=0}, tx, ty
+    return {x=ty, y=-tx, z=0}
   end
+
+  local rows = {}
   for i, p in ipairs(samples) do
-    local right, tx, ty = worldTangent(i)
+    local right = worldTangent(i)
     local off = side*wallOff
-    local bx = p.x + right.x*off
-    local by = p.y + right.y*off
-    local bz = p.z - PROFILE.shoulderDrop
     rows[i] = {
-      bx=bx, by=by, bz=bz, s=p.s,
-      -- нормаль стены смотрит на дорогу (к центру)
+      bx = p.x + right.x*off,
+      by = p.y + right.y*off,
+      bz = p.z - PROFILE.shoulderDrop - 3.0,  -- стена уходит ниже земли (нет щелей)
+      s  = p.s,
       nx = -side*right.x, ny = -side*right.y,
     }
   end
+
   for i = 1, #rows-1 do
     local A, B = rows[i], rows[i+1]
     local n = {x=A.nx, y=A.ny, z=0}
-    local a0 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz},       0, A.s/22, n)
-    local a1 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz+wallH}, 0, A.s/22 + wallH/22, n)
-    local b1 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz+wallH}, 1, B.s/22 + wallH/22, n)
-    local b0 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz},       1, B.s/22, n)
-    -- стена вертикальная: материал doubleSided, порядок не критичен
+    -- U идёт вдоль дороги (s/tileLen), V — по высоте: 0 вверху, 1 внизу
+    local uA = A.s/tileLen
+    local uB = B.s/tileLen
+    local a0 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz},         uA, 1.0, n)  -- низ
+    local a1 = addVertex(mesh, {x=A.bx, y=A.by, z=A.bz+wallH},   uA, 0.0, n)  -- верх
+    local b1 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz+wallH},   uB, 0.0, n)
+    local b0 = addVertex(mesh, {x=B.bx, y=B.by, z=B.bz},         uB, 1.0, n)
     tri(mesh, a0, b1, a1)
     tri(mesh, a0, b0, b1)
   end
@@ -823,7 +834,7 @@ local function rebuild()
   pathMin, pathMax = 0, 0
   cursorF = newCursor(0)
   cursorB = newCursor(math.pi)
-  pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,1.5,0,0
+  pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,ROAD_BASE_Z,0,0
   active = true
 
   local half = SETTINGS.spawnHalfLength
