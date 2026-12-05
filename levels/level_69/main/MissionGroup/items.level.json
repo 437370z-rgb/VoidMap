@@ -1,3 +1,2 @@
 {"name":"LevelObjects","class":"SimGroup","__parent":"MissionGroup"}
 {"name":"PlayerDopPoints","class":"SimGroup","__parent":"MissionGroup"}
-{"name":"Sky","class":"SimGroup","__parent":"MissionGroup"}
