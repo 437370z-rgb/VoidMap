@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.4.1"
+local MOD_VERSION = "0.4.2"
 local M = {}
 M.dependencies = {"ui_imgui"}
 local im = ui_imgui
@@ -395,8 +395,25 @@ end
 local function buildRibbon(samples, offsets, material)
   local mesh = newMesh(material)
   local rows = {}
+
+  -- Мировой фрейм: тангент из соседних точек, right = (ty, -tx), up с учётом уклона.
+  -- ЭТО убирает зеркалирование: передний и задний путь строятся одинаково.
+  local function worldFrame(i)
+    local a = samples[math.max(1, i-1)]
+    local b = samples[math.min(#samples, i+1)]
+    local tx, ty = b.x - a.x, b.y - a.y
+    local l = math.sqrt(tx*tx + ty*ty)
+    if l < 1e-6 then tx, ty, l = 0, 1, 1 end
+    tx, ty = tx/l, ty/l
+    local rx, ry = ty, -tx
+    local grade = (b.z - a.z) / math.max(l, 1e-6)
+    local ux, uy, uz = -tx*grade, -ty*grade, 1
+    local ul = math.sqrt(ux*ux + uy*uy + uz*uz)
+    return {x=rx, y=ry, z=0}, {x=ux/ul, y=uy/ul, z=uz/ul}
+  end
+
   for i, p in ipairs(samples) do
-    local right, up = frameAt(p)
+    local right, up = worldFrame(i)
     local pts = {}
     for j, o in ipairs(offsets) do
       pts[j] = offsetPoint(p, right, up, o.off, o.dz)
@@ -488,14 +505,16 @@ local function addPFTree(mesh, base, heading, scale, up)
     local ids = {}
     for ci, corner in ipairs(t) do
       local px, py, pz = corner.p[1]*scale, corner.p[2]*scale, corner.p[3]*scale
-      -- поворот вокруг Z
       local rx = px*ch - py*sh
       local ry = px*sh + py*ch
       local wp = { x = base.x + rx, y = base.y + ry, z = base.z + pz }
-      ids[ci] = addVertex(mesh, wp, corner.uv[1], corner.uv[2], upv)
+      -- ВАЖНО: в DAE верхушка имеет v=1, а BeamNG читает v=0 СВЕРХУ текстуры,
+      -- поэтому без инверсии дерево стоит вверх ногами ("плакучая" ель).
+      ids[ci] = addVertex(mesh, wp, corner.uv[1], 1.0 - corner.uv[2], upv)
     end
-    -- winding: наружу/вверх
-    tri(mesh, ids[1], ids[3], ids[2])
+    mesh.faces[#mesh.faces+1] = {v=ids[1],u=ids[1],n=ids[1]}
+    mesh.faces[#mesh.faces+1] = {v=ids[3],u=ids[3],n=ids[3]}
+    mesh.faces[#mesh.faces+1] = {v=ids[2],u=ids[2],n=ids[2]}
   end
 end
 
@@ -533,7 +552,17 @@ local function meshForTrees(samples, side, density, idx)
         end
       end
       if p then
-        local right, up = frameAt(p)
+        -- мировой тангент: так деревья с обеих сторон встают одинаково,
+        -- независимо от того, вперёд или назад идёт этот участок пути
+        local wi = 1
+        for k=1,#samples do if samples[k].s <= s then wi = k end end
+        local a = samples[math.max(1, wi-1)]
+        local b = samples[math.min(#samples, wi+1)]
+        local tx, ty = b.x-a.x, b.y-a.y
+        local tl = math.sqrt(tx*tx+ty*ty); if tl < 1e-6 then tx,ty,tl = 0,1,1 end
+        tx, ty = tx/tl, ty/tl
+        local right = {x=ty, y=-tx, z=0}
+        local up = {x=0, y=0, z=1}
         local row = math.floor(hash(idx*3.3+s+side)*4)
         local off = side*(treeline + 2.3 + row*6.5)
         local gd = groundDropFor(off)
