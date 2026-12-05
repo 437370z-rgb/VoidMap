@@ -1,6 +1,6 @@
 {
   "bindings": [
-    { "action": "level69_new_route", "control": "ctrl r" },
-    { "action": "level69_toggleui",  "control": "ctrl alt u" }
+    { "action": "level69_new_route", "control": "r" },
+    { "action": "level69_toggleui",  "control": "u" }
   ]
 }

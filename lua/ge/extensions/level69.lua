@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.6.1"
+local MOD_VERSION = "0.6.2"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -1297,15 +1297,40 @@ local function renderSettingsContents()
 
   im.Separator()
   -- ГАЛОЧКА ДЛЯ ДРИФТА: убрать прямые участки.
-  local chk = im.BoolPtr(SETTINGS.noStraights and 1 or 0)
-  if im.Checkbox("Убрать прямые участки", chk) then
-    SETTINGS.noStraights = (chk[0] == 1)
-    settingsDirty = true
-    settingsChangedAt = os.clock()
+  -- БЫЛ БАГ: на каждый кадр создавался НОВЫЙ BoolPtr со старым значением из
+  -- SETTINGS. im.Checkbox успевал записать в него новое, но следующий кадр
+  -- перезаписывал его старым -> галочка мигала и исчезала.
+  -- ФИКС: постоянный указатель (создаётся один раз) и чтение через номер
+  -- (BoolPtr в BeamNG — это указатель, но [0] может быть true/false, а не 1).
+  if not NO_STRAIGHT_PTR then
+    local ok, p0 = pcall(im.BoolPtr, SETTINGS.noStraights and true or false)
+    NO_STRAIGHT_PTR = ok and p0 or nil
   end
-  if SETTINGS.noStraights then
-    sliderInt("noStraightMaxLen", "Макс. длина прямой (м)", 25, 200)
+  local chk = NO_STRAIGHT_PTR
+  if chk then
+    if im.Checkbox("Убрать прямые участки", chk) then
+      local v = chk[0]
+      -- [0] бывает 1/0 и true/false — нормализуем
+      local on = (v == true) or (v == 1)
+      SETTINGS.noStraights = on
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  else
+    -- ФОЛБЭК: если BoolPtr недоступен — кнопка вместо галочки.
+    -- Юзер должен получить РАБОТАЮЩИЙ переключатель в любом случае.
+    local label = SETTINGS.noStraights and "Прямые: ВЫКЛ (убраны)" or "Прямые: ВКЛ (есть)"
+    if im.Button(label) then
+      SETTINGS.noStraights = not SETTINGS.noStraights
+      NO_STRAIGHT_PTR = nil
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
   end
+  -- ПАРАМЕТР ДЛИНЫ: показываем ВСЕГДА, а не только при включённой галочке.
+  -- Юзер: "ты говорил про параметр длины прямых участков — его нет".
+  -- Раньше он появлялся только при включённой галочке, и его не было видно.
+  sliderInt("noStraightMaxLen", "Макс. длина прямой (м)", 25, 200)
 end
 
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
@@ -1499,6 +1524,10 @@ local autoStartTried = false
 -- ============================================================
 -- ХОТКЕИ ЧЕРЕЗ IMGUI (не зависят от inputmap-файлов)
 -- ============================================================
+-- ЮЗЕР: "ctrl+R? я ни разу за все тесты его не нажимал, ТОЛЬКО R,
+-- ибо CTRL+R это полный рестарт, а R это без полной очистки".
+-- То есть нужен ЧИСТЫЙ R без модификаторов, и он ДОЛЖЕН срабатывать.
+-- Ctrl+R оставляем как альтернативу (привычка), но основной путь - R.
 local _hkRegen = -1e9
 local function pollHotkeys()
   local im = IM()
@@ -1525,13 +1554,18 @@ local function pollHotkeys()
     ctrlDown = ok and r and true or false
   end
 
-  -- Ctrl+R - новая трасса
-  if key("ImGuiKey_R") and ctrlDown then
+  -- R (без модификаторов) - новая трасса. ЭТО ОСНОВНОЙ ВАРИАНТ.
+  -- Ctrl+R тоже принимаем: привычка, и Ctrl не мешает.
+  if key("ImGuiKey_R") then
     local now = os.clock()
-    if now - _hkRegen >= 1.0 then
+    if now - _hkRegen >= 0.8 then
       _hkRegen = now
-      log("I","level69","hotkey ctrl+r -> regenerate")
+      log("I","level69","hotkey R -> regenerate (ctrl="..tostring(ctrlDown)..")")
       M.regenerate()
+      -- R в BeamNG по умолчанию = reset_physics. Если оно тоже сработает,
+      -- машину телепортирует на старт - это нормально, она останется на новой
+      -- дороге. Но если R не даёт эффекта, значит клавиша ушла в игру.
+      return
     end
   end
   -- Ctrl+U - окно настроек (не Ctrl+Alt: Alt в игре перехватывается меню)
@@ -1539,6 +1573,63 @@ local function pollHotkeys()
     M.toggleUI()
   end
 end
+
+-- ============================================================
+-- УСТАНОВКА ПРИВЯЗКИ R -> level69_new_route
+-- ============================================================
+-- Пишем прямо в core_input_bindings.bindings[].contents.bindings и сохраняем.
+-- saveBindingsToDisk сам дёргает движковый rebind, поэтому отдельный
+-- am:bind() не нужен. Если API недоступен — молча выходим: у нас есть
+-- второй путь (pollHotkeys через ImGui), R всё равно сработает.
+local function ensureRKeyBinding()
+  if level69BindingsTried then return end
+  level69BindingsTried = true
+  local ok, err = pcall(function()
+    -- ФОРСИРУЕМ ПЕРЕСКАН ДЕЙСТВИЙ.
+    -- Факт из лога: в скане нет ни одной строки с level69.json, значит наш
+    -- action-файл не попал в таблицу действий при старте. Без этого
+    -- level69_new_route не существует, и привязывать к нему нечего.
+    pcall(function() extensions.reload("core_input_actions") end)
+    local cia = extensions and extensions.core_input_actions
+    local found = false
+    if cia and cia.actionToCommands then
+      local okC, cmds = pcall(cia.actionToCommands, "level69_new_route")
+      found = okC and cmds ~= nil
+    end
+    log("I","level69","action registered: "..tostring(found))
+
+    local cib = extensions and extensions.core_input_bindings
+    if not cib or not cib.bindings then error("no core_input_bindings") end
+    local device
+    for _, d in ipairs(cib.bindings) do
+      if d.devname == "keyboard0" then device = d; break end
+    end
+    if not device or not device.contents then error("no keyboard0 device") end
+
+    local list = device.contents.bindings or {}
+    -- уже есть наша привязка? ничего не трогаем
+    for _, b in ipairs(list) do
+      if b.action == "level69_new_route" then return end
+    end
+    -- R может быть занята reset_physics: добавляем второй бинд на ту же
+    -- клавишу. Несколько действий на один control допускаются, порядок
+    -- action maps решает, что сработает - но оба сработают, если в разных
+    -- maps. Наш уровень - Normal.
+    table.insert(list, {
+      action = "level69_new_route",
+      control = "r",
+      player = 0,
+    })
+    device.contents.bindings = list
+    cib.saveBindingsToDisk(device.contents)
+    if cib.notifyUI then pcall(cib.notifyUI, "level69 binding added") end
+    log("I","level69","runtime binding: R -> level69_new_route")
+  end)
+  if not ok then
+    log("I","level69","runtime binding skipped: "..tostring(err))
+  end
+end
+M.ensureRKeyBinding = ensureRKeyBinding
 
 local function update(dtReal, dtSim, dtRaw)
   if not active then
@@ -1552,6 +1643,9 @@ local function update(dtReal, dtSim, dtRaw)
     end
     return
   end
+  -- Один раз пробуем привязать R к действию (если игра нас не просканировала)
+  if not level69BindingsTried then ensureRKeyBinding() end
+
   local now = os.clock()
   if now - lastBuildTime >= 0.15 then
     lastBuildTime = now
@@ -1595,6 +1689,21 @@ end
 
 function M.onExtensionLoaded()
   log("I","level69","GE extension loaded v"..MOD_VERSION)
+
+  -- РЕГИСТРАЦИЯ ПРИВЯЗКИ В РАНТАЙМЕ.
+  -- ФАКТ ИЗ ЛОГА: наш settings/inputmaps/keyboard_level69mod.json игра
+  -- НЕ ЧИТАЕТ. В логе ровно три inputmap-файла (keyboard.json, keyboard.diff,
+  -- mouse.diff), а `grep level69mod` = 0 во всех прогонах. Файл действий
+  -- lua/ge/extensions/core/input/actions/level69.json тоже не сканируется:
+  -- в логе НЕТ ни одной строки с level69.json.
+  -- Поэтому регистрируем привязку сами, в core_input_bindings, уже после
+  -- загрузки игры. Это единственный путь, который не зависит от того,
+  -- просканировала ли игра наши файлы.
+  pcall(function()
+    extensions.load("core_input_actions")
+    extensions.load("core_input_bindings")
+  end)
+  level69BindingsTried = false
 end
 
 function M.start()
