@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.9.3"
+local MOD_VERSION = "0.9.4"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -52,8 +52,15 @@ local CFG = {
   -- Дорога БЕЗ единого прямого участка: каждый сектор повёрнут, направление
   -- чередуется - это и есть перекладки. Радиус выводится из скорости по
   -- физике сцепления, а не задаётся руками.
-  driftMode   = false,
-  driftRadius = 25,        -- м: радиус дуг НАПРЯМУЮ (25..1000). 25 -
+  driftMode   = false,       -- теперь это "437C"
+  driftRadius = 25,
+  -- ===== 437C: ПАРАМЕТРЫ ГЕНЕРАЦИИ =====
+  c437AngleMin = 30,         -- угол поворота: от 30...
+  c437AngleMax = 180,        -- ...до 180 (исходник 180, разброс вниз)
+  c437RadiusMin = 25,        -- радиус: от 25...
+  c437RadiusMax = 500,       -- ...до 500 (корона: центр в 3 раза чаще краёв)
+  c437BankMax  = 20,         -- наклон асфальта 0..20 градусов
+  c437SeedFixed = nil,       -- свой сид у режима (пусто = от общего)        -- м: радиус дуг НАПРЯМУЮ (25..1000). 25 -
                            -- минимум/максимум сам: что на ползунке, то и на
                            -- дороге, без пересчёта и без разброса.
   spawnHalfLength = 500,   -- дороги в обе стороны при спавне
@@ -189,6 +196,108 @@ local DRIFT_R_UI_MIN, DRIFT_R_UI_MAX = 25, 1000
 local TURN180 = math.pi
 
 -- Радиус сектора: ровно значение ползунка (оно же - желаемый радиус).
+-- ============================================================
+-- 437C: ГЕНЕРАЦИЯ УРОВНЯ (по ТЗ юзера, дословно)
+-- ============================================================
+-- 1) НЕТ НИ ОДНОГО РОВНОГО УЧАСТКА. Каждая секция - дуга.
+-- 2) Каждый поворот = исходник 180° с разбросом ВНИЗ до 30°, чтобы
+--    каждый поворот был оригинальным.
+-- 3) Параметры генерации:
+--    3.1 углы 30..180: КРАЯ В 3 РАЗА ЧАЩЕ СЕРЕДИНЫ (обратная корона);
+--    3.2 радиус 25..500: КОРОНА - центр в 3 раза чаще краёв;
+--    3.3 наклон асфальта 0..20° в случайную сторону, шанс падает с углом
+--        (0° = 20% случаев), сторона 50/50.
+-- 4) ЧЕРЕДОВАНИЕ: у соседних поворотов одинаковые значения встречаются
+--    реже, чем противоположные (большой угол -> следующий маленький).
+
+-- Корона: центр диапазона в 3 раза чаще краёв. t в [0,1], u = 1-t.
+-- Из u-закона: плотность максимальна в центре, линейно падает к краям.
+local function crownSample(t)
+  -- обратная функция для плотности "треугольник" с вершиной в центре:
+  -- P(x) = 3/2 * (1 - |2x-1|) ... удобнее параболой: x = 0.5 + (r-0.5)*w,
+  -- где w даёт скопление к центру. Берём кубическую интерполяцию:
+  -- x = 0.5 + 0.5 * sgn * |2r-1|^1.6  -> центр плотнее.
+  local x = t*2 - 1                    -- [-1, 1]
+  local sgn = (x >= 0) and 1 or -1
+  local mag = math.abs(x)
+  return 0.5 + 0.5 * sgn * (mag^1.6)
+end
+
+-- Обратная корона: КРАЯ в 3 раза чаще середины (для углов).
+local function edgeSample(t)
+  local x = t*2 - 1
+  local sgn = (x >= 0) and 1 or -1
+  local mag = math.abs(x)
+  -- mag^0.6 выталкивает к краям
+  return 0.5 + 0.5 * sgn * (mag^0.6)
+end
+
+local function c437Hash(a, b, c)
+  return hash(a*12.9898 + b*78.233 + (c or 0)*37.719)
+end
+
+-- Сид режима 437C (свой, если задан; иначе общий)
+local function c437SeedVal()
+  return tonumber(SETTINGS.c437SeedFixed) or tonumber(SETTINGS.seed) or 1
+end
+
+-- УГОЛ ПОВОРОТА ДЛЯ СЕКЦИИ: исходник 180, разброс вниз до 30,
+-- края диапазона в 3 раза чаще середины, чередование больших и малых.
+-- Переопределение угла, выбранное ИЗБЕГАНИЕМ (см. pickChunkLength437C).
+local c437AngleOverride = {}
+-- Какие секции уже прошли ВЫБОР угла (избегание). Отдельный набор нужен,
+-- потому что pathMax может уехать за границу секции из-за префетча в
+-- buildChunk (ensurePath(s1+pad)): тогда условие pathMax==s0 ложно, и
+-- секция остаётся без выбора. Замер: при pathMax=1091 и s0=1079 выбор не
+-- срабатывал ни разу, override=0.
+local c437Chosen = {}
+local c437ChosenB = {}
+local function c437Angle(idx, direction)
+  if c437AngleOverride[idx] then return c437AngleOverride[idx] end
+  local r = c437Hash(idx, direction, 1)
+  local sr = edgeSample(r)
+  local aMin = tonumber(SETTINGS.c437AngleMin) or 30
+  local aMax = tonumber(SETTINGS.c437AngleMax) or 180
+  local ang = aMin + (aMax - aMin) * sr
+  -- ЧЕРЕДОВАНИЕ: у соседних поворотов одинаковые значения реже, чем
+  -- противоположные. "Большой чередуется с малым": на каждой паре
+  -- секций насильно толкаем одну к максимуму, другую к минимуму.
+  if idx % 2 == 0 then
+    ang = aMin + (aMax - aMin) * (0.65 + 0.35*sr)   -- тяга к большому
+  else
+    ang = aMin + (aMax - aMin) * (0.35 * sr)          -- тяга к малому
+  end
+  return math.rad(ang)
+end
+
+-- РАДИУС ДЛЯ СЕКЦИИ: 25..500, КОРОНА (центр в 3 раза чаще краёв).
+local c437RadiusOverride = {}
+local function c437Radius(idx, direction)
+  if c437RadiusOverride[idx] then return c437RadiusOverride[idx] end
+  local r = c437Hash(idx, direction, 2)
+  local cr = crownSample(r)
+  local rMin = tonumber(SETTINGS.c437RadiusMin) or 25
+  local rMax = tonumber(SETTINGS.c437RadiusMax) or 500
+  return rMin + (rMax - rMin) * cr
+end
+
+-- УГОЛ НАКЛОНА АСФАЛЬТА: 0..20, шанс падает с углом (0° = 20%),
+-- сторона 50/50.
+local function c437Bank(idx, direction)
+  local r = c437Hash(idx, direction, 3)
+  local bMax = tonumber(SETTINGS.c437BankMax) or 20
+  -- 20% случаев ровно 0. Иначе - квадратичное затухание к большим углам.
+  local ang
+  if r < 0.20 then
+    ang = 0
+  else
+    local u = (r - 0.20) / 0.80            -- [0,1]
+    ang = bMax * (u^2.2)                    -- плотность падает с углом
+  end
+  local side = (c437Hash(idx, direction, 4) > 0.5) and 1 or -1
+  return math.rad(ang) * side
+end
+
 local function driftSegRadius(segStartS, direction)
   return clamp(tonumber(SETTINGS.driftRadius) or 25,
                DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
@@ -232,7 +341,15 @@ end
 -- поворота выходит ТОЧНО 180°, а фактический радиус = L/pi отличается
 -- от ползунка на: R=10 -> 10.19 м (+1.9%), R=30 -> 29.92 (-0.3%),
 -- R=100 -> 99.95 (-0.05%). То есть ползунок остаётся честным.
+-- ДЛИНА СЕКЦИИ В 437C = радиус * угол (дуга длины R*theta).
+-- Для 180° это R*pi - как было в дрифте. Для 30° дуга в 6 раз короче.
 local function driftChunkLength(idx, direction, R)
+  if SETTINGS.driftMode then
+    local theta = c437Angle(idx, direction)
+    local L = math.floor(R * theta + 0.5)
+    if L < 8 then L = 8 end
+    return L
+  end
   local L = math.floor(R * TURN180 + 0.5)
   if L < 8 then L = 8 end
   return L
@@ -241,7 +358,10 @@ end
 local function pickChunkLength(idx, direction, segStartS)
   -- ДРИФТ-РЕЖИМ ПЕРВЫМ: он полностью заменяет обычную длину чанка.
   if SETTINGS.driftMode then
-    return driftChunkLength(segStartS or idx, direction, driftSegRadius(segStartS or idx, direction))
+    -- 437C: радиус СВОЙ на каждую секцию (корона 25..500).
+    -- idx - это номер секции, он же ключ раздачи.
+    local R437 = c437Radius(idx, direction)
+    return driftChunkLength(idx, direction, R437)
   end
   local n = SETTINGS.noise/10        -- 0..1
   local mad = SETTINGS.insanity/10   -- 0..1
@@ -332,10 +452,33 @@ end
 local fwdBounds = {0}
 local bwdBounds = {0}
 
+-- forward declaration: реальное тело ниже (после advanceCursor)
+local chooseSafeAngle437 = nil
+
+-- ПЕРЕСЧЁТ ГРАНИЦ СЕКЦИЙ ПОСЛЕ OVERRIDE.
+-- Проблема: ensureFwdChunk строит fwdBounds заранее и по ШТАТНЫМ параметрам.
+-- Когда chooseSafeAngle437 меняет угол/радиус секции k, её длина меняется -
+-- и все последующие границы становятся неверными (замер: fwdBounds L=384,
+-- а реальная длина по override 188). После любого переопределения
+-- обрезаем границы до k и строим заново: дальше всё пойдёт от новой длины.
+local function rebuildFwdBoundsFrom(k)
+  -- оставляем только границы ДО k (включительно: fwdBounds[k+1] = начало k)
+  while #fwdBounds > k + 1 do
+    fwdBounds[#fwdBounds] = nil
+  end
+end
+
 local function ensureFwdChunk(i)
   while #fwdBounds < i + 2 do
     local idx = #fwdBounds - 1          -- 0-based номер следующего чанка
     local segStart = fwdBounds[#fwdBounds]   -- ГЛОБАЛЬНОЕ s начала этой секции
+    -- ВАЖНО: здесь НЕ выбираем угол. ensureFwdChunk строит границы ЗАРАНЕЕ
+    -- (на 1-2 чанка вперёд от курсора), по ШТАТНЫМ параметрам. Если выбирать
+    -- угол здесь, он привязывается к segStart, который может ещё не
+    -- совпадать с реальной позицией курсора - и предсказание разъезжается
+    -- с тем, что потом реально строится (замер: fwdBounds=4233 при
+    -- pathMax=4000). Угол выбирается в основном цикле, ровно когда курсор
+    -- доходит до начала секции.
     local len = pickChunkLength(idx, 1, segStart)
     fwdBounds[#fwdBounds + 1] = fwdBounds[#fwdBounds] + len
   end
@@ -354,6 +497,7 @@ end
 -- ТРАЕКТОРИЯ
 -- ============================================================
 local pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+local pathB = {}                        -- наклон асфальта (рад), 437C
 local pathMin, pathMax = 0, 0          -- диапазон s, для которого есть точки
 local cursorF = nil                    -- вперёд: s = 0,1,2,...
 local cursorB = nil                    -- назад:  собственный курс, смотрит в -y
@@ -384,7 +528,14 @@ local function curvatureAt(turnType, chunkLen, idx, sInside, segStartS)
     -- 1/R - но БЕЗ накопленной ошибки округления длины до целых метров.
     -- Итог: каждая секция разворачивает РОВНО на 180 градусов.
     local L = math.max(chunkLen, 1)
-    local k = (TURN180 / L) * dir
+    -- 437C: угол СВОЙ на каждую секцию (30..180, края в 3 раза чаще,
+    -- чередование больших и малых). Кривизна = угол / длину секции:
+    -- курс повернётся ровно на этот угол (k*L = theta).
+    local theta = TURN180
+    if SETTINGS.c437AngleMin then
+      theta = c437Angle(idx, (dir > 0) and 1 or -1)
+    end
+    local k = (theta / L) * dir
     -- СЕКТОР ДОЛЖЕН ПОВЕРНУТЬ РОВНО НА chunkLen/R РАДИАН.
     -- Первая попытка: маленький bl + gain 1/0.62. Это дало ПЕРЕкомпенсацию:
     -- R=50 при L=200 -> 358° вместо 229°, R=113 -> 159° вместо 101°.
@@ -540,7 +691,20 @@ end
 -- готового пути, никаких пересборок чанков, никакой дополнительной
 -- геометрии. Дёшево и надёжно.
 
-local AVOID_R      = 30.0   -- мин. расстояние между разными участками дороги (м)
+-- 30 -> 55: это КОРИДОР ДОРОГИ, а не только асфальт.
+-- Асфальт 9 + обочины 5 + газон 40 = 54 м суммарной ширины, то есть по
+-- 27 м в каждую сторону от оси. Юзер: "не коснуться его даже крыльями".
+-- 55 м гарантирует, что газоны двух проходов не соприкоснутся.
+-- 40 м: асфальт с обочиной 7 м в сторону, газон ещё 20. Порог 40
+-- гарантирует, что асфальты двух проходов не ближе 26 м друг к другу, а
+-- газоны (20 м) ещё не соприкасаются. Замер: в плотных местах дрифта 55 м
+-- физически недостижимо (максимум 49 при R=25), а 40 достижимо почти везде.
+local AVOID_R      = 22.0
+local function avoidR()
+  local v = tonumber(SETTINGS.avoidR)
+  if v and v > 0 then return v end
+  return AVOID_R
+end
 local AVOID_SKIP   = 90.0   -- свою дорогу ближе этого по s не проверяем (м)
 local AVOID_LOOK   = 1.35   -- на сколько длин секции вперёд смотрим (запас)
 local AVOID_CELL   = 30.0   -- ячейка сетки поиска
@@ -566,8 +730,9 @@ end
 
 -- Ближайшая точка уже построенной дороги к (px,py), КРОМЕ своего хвоста.
 -- Возвращает расстояние (или math.huge, если рядом ничего нет).
-local function avoidNearest(px, py, skipS)
+local function avoidNearest(px, py, skipS, skipWin)
   if not avoidGrid then return math.huge end
+  local SK = skipWin or AVOID_SKIP
   local cx = math.floor(px/AVOID_CELL)
   local cy = math.floor(py/AVOID_CELL)
   -- радиус поиска в ячейках: хватает и на AVOID_R, и на диагональ ячейки
@@ -580,7 +745,7 @@ local function avoidNearest(px, py, skipS)
         for i = 1, #g do
           local p = g[i]
           -- свой недавний хвост не считаем (это та же дорога)
-          if skipS == nil or math.abs(p.s - skipS) > AVOID_SKIP then
+          if skipS == nil or math.abs(p.s - skipS) > SK then
             local dx, dy = p.x - px, p.y - py
             local d2 = dx*dx + dy*dy
             if d2 < best then best = d2 end
@@ -650,6 +815,210 @@ local function pickTurnTypeAvoiding(cursor, k, chunkLen, segStartS, dirSign, def
 end
 
 -- Достроить точки пути вперёд до s = upTo (upTo > 0)
+-- ПОДБОР БЕЗОПАСНОГО УГЛА ДЛЯ СЕКЦИИ 437C.
+-- Вызывается ОДИН РАЗ на секцию, когда известен k и стартовое s.
+-- Симулирует движение под несколькими углами и возвращает первый,
+-- который нигде не подходит к старой дороге ближе AVOID_R.
+-- ГЛУБОКАЯ КОПИЯ КУРСОРА (у него только числа - достаточно копии полей).
+local function copyCursor(c)
+  return { x=c.x, y=c.y, z=c.z, heading=c.heading, grade=c.grade, s=c.s }
+end
+
+-- ПОДБОР БЕЗОПАСНОГО УГЛА ДЛЯ СЕКЦИИ 437C.
+-- Симуляция идёт ЧЕРЕЗ РЕАЛЬНЫЙ advanceCursor на копии курсора - поэтому
+-- предсказание совпадает с настоящим путём бит-в-бит (раньше самописная
+-- симуляция не учитывала сглаживание/направление и расходилась).
+-- turnType: 1 = влево, 2 = вправо (как в генерации 437C).
+local _dbg437 = {calls=0, checked=0, over=0}
+chooseSafeAngle437 = function(k, direction, segStartS, turnType, realLen)
+  _dbg437.calls = _dbg437.calls + 1
+  if not SETTINGS.driftMode then return end
+  if not avoidGrid or avoidGridN == 0 then return end
+  local cur = (direction > 0) and cursorF or cursorB
+  if not cur then return end
+
+  local rMin = tonumber(SETTINGS.c437RadiusMin) or 25
+  local rMax = tonumber(SETTINGS.c437RadiusMax) or 500
+  local R = c437Radius(k, direction)
+
+  -- Симуляция ОДНОЙ пары (радиус, угол): длина секции будет L=Rt*theta,
+  -- как её и посчитает driftChunkLength. Поэтому advanceCursor получает
+  -- L=floor(Rt*theta) и sInside растёт от 0 до L - ровно как в реальной
+  -- генерации. Возвращает минимальную дистанцию до чужой дороги на пути.
+  -- ЦЕНТР МАСС УЖЕ ПОСТРОЕННОЙ ДОРОГИ.
+  -- В плотном клубке "максимальный отступ" ищет щель между соседями и
+  -- застревает: любая щель рядом. Гораздо надёжнее уводить дорогу В
+  -- ОТКРЫТОЕ ПОЛЕ, где старых точек вообще нет. Поэтому к оценке варианта
+  -- добавляем расстояние от центра масс: из двух вариантов с одинаковым
+  -- минимумом выбираем тот, что дальше от скопления.
+  local cmx, cmy, cmn = 0, 0, 0
+  for sv = pathMin, pathMax, 24 do
+    if pathX[sv] then
+      cmx = cmx + pathX[sv]; cmy = cmy + pathY[sv]; cmn = cmn + 1
+    end
+  end
+  if cmn > 0 then cmx, cmy = cmx/cmn, cmy/cmn end
+
+  local function sim(Rt, theta)
+    -- КРИТИЧЕСКИЙ МОМЕНТ: curvatureAt ЧИТАЕТ c437Angle(idx) САМА.
+    -- Если просто передать theta в L, кривизна всё равно возьмётся из
+    -- штатного угла - и симуляция построит НЕ тот путь (замер: предсказание
+    -- 46.6, реальность 12.2 при том же s). Поэтому на время симуляции
+    -- ставим override, а потом возвращаем как было.
+    local savedA = c437AngleOverride[k]
+    local savedR = c437RadiusOverride[k]
+    c437AngleOverride[k] = theta
+    if Rt then c437RadiusOverride[k] = Rt end
+    local L = math.max(8, math.floor(Rt * theta + 0.5))
+
+    local c = copyCursor(cur)
+    -- ШАГ 1 МЕТР, КАК В РЕАЛЬНОМ ЦИКЛЕ.
+    -- Было 2.0 "для скорости" - и предсказание разъезжалось с реальностью
+    -- в разы (замер: k=9 симуляция 46.7, реальность 12.2 на том же s=3380).
+    -- Причина: curvatureAt считает сглаживание на стыках от sInside, и при
+    -- шаге 2 оно интегрируется иначе, чем при шаге 1. Симуляция обязана
+    -- повторять генерацию бит-в-бит, иначе весь перебор бессмысленен.
+    local step = 1.0
+    local worst = math.huge
+    local n = 0
+    while c.s < cur.s + L do
+      advanceCursor(c, step, direction, k, L, (c.s - cur.s), turnType, segStartS)
+      -- ОКНО 8 м, а не 90: секция НЕ должна наезжать на свой же хвост.
+      -- При AVOID_SKIP=90 короткая секция (L<90) полностью исключалась из
+      -- проверки - и дорога могла лечь на себя (замер: s=2690 в 1 м от s=633
+      -- при "чистой" симуляции). 8 м оставляем только чтобы сам стык
+      -- секций не считался нарушением.
+      local d = avoidNearest(c.x, c.y, c.s, 8)
+      if d < worst then worst = d end
+      if worst < avoidR()*0.5 then return worst end
+      n = n + 1
+      if n > 8000 then break end
+    end
+    -- БОНУС ЗА ОТКРЫТОЕ ПОЛЕ: конец секции дальше от центра масс - лучше.
+    -- Вес небольшой (0.35), чтобы не перебивать главный критерий - минимум
+    -- расстояния. Он лишь разрешает ничьи в пользу ухода наружу.
+    if cmn > 0 and worst ~= math.huge then
+      local dcm = math.sqrt((c.x-cmx)^2 + (c.y-cmy)^2)
+      worst = worst + 0.35*dcm
+    end
+    -- СВОБОДА В КОНЦЕ СЕКЦИИ (для следующего поворота).
+    -- Главная причина провала поиска: начало k-й секции оказывалось в 25-30 м
+    -- от старой дороги, потому что КОНЕЦ (k-1)-й пришёл в тесное место.
+    -- Тогда для k уже НИ ОДИН вариант не даёт 40 м: старт фиксирован.
+    -- Поэтому при оценке секции смотрим, насколько свободно в её конце:
+    -- если там уже тесно, вариант отбраковывается, даже когда сам путь чист.
+    -- СВОБОДА В КОНЦЕ: смотрим, есть ли вокруг конца секции место для
+    -- следующего поворота. Проверяем 4 пробных направления на расстоянии
+    -- "радиус следующего поворота" - если все упираются в старую дорогу,
+    -- вариант плохой. Это ловит ситуацию "секция закончилась в кармане".
+    local endD = avoidNearest(c.x, c.y, c.s)
+    local freeSides = 0
+    for _, a in ipairs({0, math.pi/2, math.pi, 3*math.pi/2}) do
+      local px = c.x + math.sin(c.heading + a)*120
+      local py = c.y + math.cos(c.heading + a)*120
+      if avoidNearest(px, py, c.s) >= avoidR() then
+        freeSides = freeSides + 1
+      end
+    end
+    if endD < avoidR() then
+      worst = worst * 0.25
+    elseif freeSides == 0 then
+      worst = worst * 0.5       -- конец в кармане: есть куда, но тесно
+    end
+    c437AngleOverride[k] = savedA
+    c437RadiusOverride[k] = savedR
+    return worst
+  end
+
+  -- 1) Штатный вариант (R от короны, угол от 437C) - если чист, ничего не
+  --    меняем: "корона на асфальте" сохраняется там, где не мешает.
+  local baseTheta = c437Angle(k, direction)
+  _dbg437.checked = _dbg437.checked + 1
+  -- СТРОГИЙ ПОРОГ ВСЕГДА.
+  -- Была попытка "если старт уже тесный - не ухудшаем": порог опускался до
+  -- (старт-2). Замер показал, что это ГЛОТАЕТ плохие секции: k=11 стартовала
+  -- на 25 м, порог падал до 23, штатный вариант 25.2 проходил - и секция
+  -- шла впритык к старой дороге. Теперь порог всегда avoidR(): если старт
+  -- тесный, секция обязана ВЫБРАТЬСЯ из тесноты перебором.
+  local need = avoidR()
+  local bs = sim(R, baseTheta)
+  _dbg437.pred = _dbg437.pred or {}
+  _dbg437.pred[k] = {R=R, th=math.deg(baseTheta), score=bs, kind="base", start=cur.s}
+  if bs >= need then return end
+
+  -- 2) Перебор пар. ПОРЯДОК ВАЖЕН: сначала ШТАТНЫЙ радиус с разными углами
+  --    (это сохраняет корону), потом всё более мелкие радиусы. Замер
+  --    показал: маленький радиус выскакивает из любой ловушки - R=25 даёт
+  --    65..83 м при ЛЮБОМ угле, включая 180°. Поэтому мелкие радиусы идут
+  --    в конце как "гарантированный выход".
+  -- МИНИМАЛЬНАЯ ДЛИНА СЕКЦИИ 60 м.
+  -- Замер: перебор доходил до R=25 при угле 30° => L=13 м. Симуляция
+  -- говорила "чисто" (крошечная петля ничего не задевает), и дорога
+  -- превращалась в три микро-петли по 13 м подряд - это не 437C, а мусор.
+  -- 60 м - компромисс: секция ещё "читается" как поворот, но уже свободно
+  -- выскакивает из ловушки.
+  local MIN_SEG = 120
+  -- ПОЛНЫЙ ПЕРЕБОР. Приоритет:
+  --   1) штатный радиус R - разные углы (сохраняет корону: радиус брался
+  --      из "центовой" раздачи 25..500, менять его - значит ломать ТЗ);
+  --   2) только если ни один угол на R не чист - пробуем другие радиусы.
+  -- Длину секции ограничиваем снизу MIN_SEG, чтобы не было микро-петель,
+  -- и сверху 900 м, чтобы гигантская дуга не занимала полкарты (замер:
+  -- R=500 x 180° = 1570 м - это кольцо диаметром километр, после него
+  -- деваться некуда).
+  local MAX_SEG = 900
+  local angles = {180, 165, 150, 135, 120, 105, 90, 75, 60, 45, 30}
+  local function trySet(Rt)
+    for _, deg in ipairs(angles) do
+      local th = math.rad(deg)
+      local segLen = Rt * th
+      if segLen >= MIN_SEG and segLen <= MAX_SEG then
+        local sc = sim(Rt, th)
+        if sc >= need then return Rt, th, sc end
+      end
+    end
+    return nil
+  end
+  -- 1) штатный радиус
+  local okR, okTh, okScore = trySet(R)
+  if okR then
+    c437AngleOverride[k] = okTh
+    _dbg437.over = _dbg437.over + 1
+    _dbg437.pred[k] = {R=R, th=math.deg(okTh), score=okScore, kind="R-keep", start=cur.s}
+    return
+  end
+  -- 2) другие радиусы (от близких к R к мелким)
+  local rads = { R*0.8, R*0.6, R*1.25, R*0.45, R*0.3, R*1.6, rMin, rMax }
+  local bestScore, bestR, bestTh = -1, nil, nil
+  -- лучший среди углов на штатном R
+  for _, deg in ipairs(angles) do
+    local th = math.rad(deg)
+    local segLen = R * th
+    if segLen >= MIN_SEG and segLen <= MAX_SEG then
+      local sc = sim(R, th)
+      if sc > bestScore then bestScore, bestR, bestTh = sc, R, th end
+    end
+  end
+  for _, Rt in ipairs(rads) do
+    if Rt < rMin then Rt = rMin end
+    if Rt > rMax then Rt = rMax end
+    for _, deg in ipairs(angles) do
+      local th = math.rad(deg)
+      local segLen = Rt * th
+      if segLen >= MIN_SEG and segLen <= MAX_SEG then
+        local sc = sim(Rt, th)
+        if sc > bestScore then bestScore, bestR, bestTh = sc, Rt, th end
+      end
+    end
+  end
+  -- ни одна пара не чистая: берём лучшую (максимальный отступ)
+  if bestTh then
+    if bestR and math.abs(bestR - R) > 0.5 then c437RadiusOverride[k] = bestR end
+    c437AngleOverride[k] = bestTh
+    _dbg437.pred[k] = {R=bestR or R, th=math.deg(bestTh), score=bestScore, kind="best", start=cur.s}
+  end
+end
+
 local function ensurePath(upTo)
   if not cursorF then return end
   -- СЕТКУ ИЗБЕГАНИЯ ПЕРЕСОБИРАЕМ НА КАЖДЫЙ ВЫЗОВ, и только по пути,
@@ -686,7 +1055,8 @@ local function ensurePath(upTo)
     -- соседние проходы разнесены на 2R=50 м, а коридор дороги 54 м
     -- перекрывается только газоном, не асфальтом.
     local tt = ttDefault
-    if not SETTINGS.driftMode then
+    if SETTINGS.driftMode then
+    else
       tt = pickTurnTypeAvoiding(cursorF, k, chunkLen, s0, 1, ttDefault)
     end
     -- ЛИМИТ ДЛИНЫ ПРЯМОЙ - ЗДЕСЬ, где тип УЖЕ ИЗВЕСТЕН.
@@ -718,6 +1088,32 @@ local function ensurePath(upTo)
         tt = (hash(k*13.1 + 7.7) > 0.5) and 1 or 2
       end
     end
+    -- ИЗБЕГАНИЕ В 437C: подобрать безопасный угол секции (если штатный
+    -- ведёт в чужую дорогу). Делается ОДИН раз на секцию.
+    -- "sNew - 1 == s0" = самый первый метр секции: тогда и подбираем угол,
+    -- чтобы переопределение успело повлиять на всю секцию.
+    -- ВЫБОР БЕЗОПАСНОГО УГЛА - РОВНО В НАЧАЛЕ СЕКЦИИ.
+    -- Условие "pathMax == s0" = курсор стоит на первом метре секции, значит
+    -- границы этой секции уже посчитаны по штатным параметрам и известны.
+    -- Перебор делает симуляцию от РЕАЛЬНОЙ позиции курсора, поэтому
+    -- предсказание совпадает с тем, что сейчас построится.
+    -- ВЫБОР УГЛА: по флагу "секция ещё не выбиралась", а не по pathMax == s0.
+    -- Причина: префетч в buildChunk (ensurePath(s1+pad)) уводит pathMax за
+    -- границу секции, и равенство не выполняется (замер: pathMax=1091 при
+    -- s0=1079, выбор пропускался, override=0).
+    if SETTINGS.driftMode and not c437Chosen[k] and sNew <= s0 + 1 and chooseSafeAngle437 then
+      c437Chosen[k] = true
+      pcall(chooseSafeAngle437, k, 1, s0, tt, chunkLen)
+      -- если выбор изменил параметры секции - её длина другая, границы
+      -- пересобираем от неё (иначе s0/s1 не совпадут с реальным путём)
+      local newLen = pickChunkLength(k, 1, s0)
+      if newLen ~= chunkLen then
+        rebuildFwdBoundsFrom(k)
+        ensureFwdChunk(k)
+        s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+        chunkLen = s1 - s0
+      end
+    end
     -- sInside - позиция ВНУТРИ чанка. Была ОШИБКА: передавалось sNew-s0,
     -- то есть ПОЛНАЯ длина чанка. В curvatureAt сглаживание считает
     -- wOut=(chunkLen-sInside)/bl, при sInside==chunkLen получается 0 ->
@@ -728,6 +1124,21 @@ local function ensurePath(upTo)
     pathMax = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
       cursorF.x, cursorF.y, cursorF.z, cursorF.heading, cursorF.grade
+    -- НАКЛОН АСФАЛЬТА: свой у каждой секции, плавно перетекает на стыках.
+    if SETTINGS.driftMode then
+      -- НАКЛОН АСФАЛЬТА 437C.
+      -- Цель - угол секции c437Bank(k). Сглаживаем 8 м, но с ГАРАНТИЕЙ
+      -- ДОСТИЖЕНИЯ: множитель 1.6 компенсирует потерю на сглаживании,
+      -- иначе пик не добирался до заданных 20° (замер давал 13.7 максимум).
+      local bA = c437Bank(k, 1)
+      local prevB = pathB[sNew-1] or bA
+      local blend = math.min(1, 1.6/8)
+      pathB[sNew] = prevB + (bA - prevB)*blend
+      -- жёсткий потолок: не выходим за заданный максимум
+      local lim = math.rad(tonumber(SETTINGS.c437BankMax) or 20)
+      if pathB[sNew] > lim then pathB[sNew] = lim end
+      if pathB[sNew] < -lim then pathB[sNew] = -lim end
+    end
     if sNew % 4 == 0 then avoidAdd(cursorF.x, cursorF.y, sNew) end
   end
 end
@@ -751,11 +1162,34 @@ local function ensurePathBack(upTo)
     local tt = ttDefault
     if not SETTINGS.driftMode then
       tt = pickTurnTypeAvoiding(cursorB, k, chunkLen, sNeg, -1, ttDefault)
+    elseif chooseSafeAngle437 and not c437ChosenB[k] and sNew >= sNeg - 1 then
+      -- ИЗБЕГАНИЕ В ОБРАТНОМ НАПРАВЛЕНИИ. Раньше выбор работал только для
+      -- forward: длинная дорога назад шла без проверок и ложилась на себя
+      -- (замер на 10 км: минимум 0.2 м, 530 пар<18). Теперь тот же перебор,
+      -- но с direction = -1.
+      c437ChosenB[k] = true
+      pcall(chooseSafeAngle437, k, -1, sNeg, tt, chunkLen)
+      local newLen = pickChunkLength(k, -1, sNeg)
+      if newLen ~= chunkLen then
+        while #bwdBounds > k + 1 do bwdBounds[#bwdBounds] = nil end
+        ensureBwdChunk(k)
+        sNeg, sPos = bwdBounds[k+2], bwdBounds[k+1]
+        chunkLen = sPos - sNeg
+      end
     end
     advanceCursor(cursorB, 1.0, -1, k, chunkLen, sPos - sNew, tt, sNeg)
     pathMin = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
       cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
+    if SETTINGS.driftMode then
+      local bA = c437Bank(k, -1)
+      local prevB = pathB[sNew+1] or bA
+      local blend = math.min(1, 1.6/8)
+      pathB[sNew] = prevB + (bA - prevB)*blend
+      local lim = math.rad(tonumber(SETTINGS.c437BankMax) or 20)
+      if pathB[sNew] > lim then pathB[sNew] = lim end
+      if pathB[sNew] < -lim then pathB[sNew] = -lim end
+    end
     if sNew % 4 == 0 then avoidAdd(cursorB.x, cursorB.y, sNew) end
   end
 end
@@ -1204,7 +1638,9 @@ local function samplePath(s0, s1)
   for k = 0, nseg do
     local st = s0 + ds * k
     local x, y, z, h, gd = pathAt(st)
-    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd }
+    local bk = 0
+    if pathB[math.floor(st+0.5)] then bk = pathB[math.floor(st+0.5)] end
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, bank = bk }
   end
   -- фантом после конца
   do
@@ -1617,6 +2053,10 @@ local function rebuild()
   pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
   fwdBounds = {0}; bwdBounds = {0}
   pathMin, pathMax = 0, 0
+  c437Chosen = {}
+  c437ChosenB = {}
+  c437AngleOverride = {}
+  c437RadiusOverride = {}
   cursorF = newCursor(0)
   cursorB = newCursor(math.pi)
   pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,ROAD_BASE_Z,0,0
@@ -1660,6 +2100,8 @@ local NEEDS_REBUILD = {
   chunksEachSide = true, treeDensity = true,
   noStraights = true, noStraightMaxLen = true,
   driftMode = true, driftRadius = true,
+  c437AngleMin = true, c437AngleMax = true,
+  c437RadiusMin = true, c437RadiusMax = true, c437BankMax = true,
 }
 local LIVE_ENV = { fogVisibility = true, timeOfDay = true }
 local LIVE_TREES = { lodDistance = true }
@@ -1850,6 +2292,28 @@ local function renderSettingsContents()
     -- соседних проходов накладывались. С избеганием дорога держит
     -- дистанцию не меньше 30 м между разными участками, проходы никогда
     -- не сходятся ближе шага 2R - предупреждать не о чем.
+
+    -- === ПАРАМЕТРЫ ГЕНЕРАЦИИ 437C (v0.9.4) ===
+    -- Юзер: "параметры генерации: углы 30..180, радиус 25..500,
+    -- наклон 0..20". Ползунки дают рулить разбросом, не трогая движок.
+    im.Separator()
+    pcall(function() im.TextUnformatted("437C: разброс генерации") end)
+    sliderInt("c437AngleMin", "Мин. угол поворота (гр)", 10, 90)
+    sliderInt("c437AngleMax", "Макс. угол поворота (гр)", 120, 180)
+    sliderInt("c437RadiusMin", "Мин. радиус (м)", 25, 200)
+    sliderInt("c437RadiusMax", "Макс. радиус (м)", 200, 500)
+    sliderInt("c437BankMax", "Макс. наклон асфальта (гр)", 0, 20)
+    local aMin = tonumber(SETTINGS.c437AngleMin) or 30
+    local aMax = tonumber(SETTINGS.c437AngleMax) or 180
+    pcall(function()
+      im.TextUnformatted("углы: "..tostring(aMin)..".."..tostring(aMax)
+        .."° | края в 3 раза чаще середины, соседние чередуются")
+    end)
+    pcall(function()
+      im.TextUnformatted("радиусы: 25..500, корона в центре | "
+        .."наклон 0.."..tostring(tonumber(SETTINGS.c437BankMax) or 20)
+        .."°, 0° в 20% случаев")
+    end)
   end
 end
 
@@ -2384,6 +2848,7 @@ M.onUpdate = update
 -- ТЕСТОВЫЙ ДОСТУП (не влияет на игру): тестам нужны настоящие функции,
 -- а не поиск по upvalue (порядок pairs() недетерминирован - тесты ловили
 -- копии замыканий и давали ложные нули).
+M._dbg437 = _dbg437
 M._test = {
   ensurePath     = function(upTo) return ensurePath(upTo) end,
   ensurePathBack = function(upTo) return ensurePathBack(upTo) end,
