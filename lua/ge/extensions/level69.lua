@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.7"
+local MOD_VERSION = "0.8.8"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -1690,8 +1690,12 @@ local function buildChunk(index, s0, s1)
   -- заново ведёт курсор по тем же s и перезаписывает pathZ БЕЗ подъёма
   -- (в замере мост поднимался до +20 м и тут же падал обратно к 5).
   -- Теперь достройка - только если реально не хватает метров.
-  if pathMax < s1 + pad then ensurePath(s1 + pad) end
-  if pathMin > s0 - pad then ensurePathBack(s0 - pad) end
+  local grew = false
+  if pathMax < s1 + pad then ensurePath(s1 + pad); grew = true end
+  if pathMin > s0 - pad then ensurePathBack(s0 - pad); grew = true end
+  -- путь вырос -> новые участки построены БЕЗ мостов. Поднимаем их сразу,
+  -- иначе на стыке старый (поднятый) путь обрывался бы вниз к новому.
+  if grew then pcall(applyBridges) end
   local samplesAll = samplePath(s0, s1)
   if #samplesAll < 2 then return end
   -- в меш идут только настоящие ряды; фантомы остаются для расчёта тангентов
@@ -1998,6 +2002,12 @@ local function rebuild()
     buildChunk(-k-1, s0, s1)
     k = k + 1
   end
+  -- МОСТЫ ЕЩЁ РАЗ, ПОСЛЕ ВСЕЙ ГЕОМЕТРИИ.
+  -- buildChunk может достраивать путь (ensurePath/ensurePathBack с pad), и
+  -- этот путь приходит БЕЗ мостов. Первый вызов applyBridges был до этого,
+  -- поэтому пары на новых участках оставались плоскими (замер: dz=1.11 м
+  -- вместо 9). Здесь путь уже финальный - поднимаем всё, что осталось.
+  pcall(applyBridges)
   reloadCollisionNoTrees()
   collisionDirty = false
 end
@@ -2091,150 +2101,23 @@ local function renderSettingsContents()
   end
 
   im.Separator()
-  sliderInt("treeDensity", "Плотность деревьев", 0, 10)
-  sliderInt("chunksEachSide", "Чанков в каждую сторону", 2, 16)
-
-  im.Separator()
   -- В ДРИФТЕ ЭТИ ДВА ЭЛЕМЕНТА НЕ НУЖНЫ И ТОЛЬКО ПУТАЮТ.
   -- Разворот 180 означает, что прямых участков нет по определению (каждая
   -- секция - полуокружность), а "макс. длина прямой" не к чему применить.
   -- Юзер просил в дрифте только радиус - оставляем только радиус.
-  -- "УБРАТЬ ПРЯМЫЕ" СКРЫВАЕМ ТОЛЬКО В 437C (там прямых нет по определению).
-  -- В дрифте тоже нет, но юзер просил видеть дрифт-галочку отдельно, поэтому
-  -- прячем только в 437C, чтобы не путать.
-  if not SETTINGS.driftMode and not SETTINGS.mode437C then
-  -- ГАЛОЧКА ДЛЯ ДРИФТА: убрать прямые участки.
-  -- БЫЛ БАГ: на каждый кадр создавался НОВЫЙ BoolPtr со старым значением из
-  -- SETTINGS. im.Checkbox успевал записать в него новое, но следующий кадр
-  -- перезаписывал его старым -> галочка мигала и исчезала.
-  -- ФИКС: постоянный указатель (создаётся один раз) и чтение через номер
-  -- (BoolPtr в BeamNG — это указатель, но [0] может быть true/false, а не 1).
-  if not NO_STRAIGHT_PTR then
-    local ok, p0 = pcall(im.BoolPtr, SETTINGS.noStraights and true or false)
-    NO_STRAIGHT_PTR = ok and p0 or nil
-  end
-  local chk = NO_STRAIGHT_PTR
-  if chk then
-    if im.Checkbox("Убрать прямые участки", chk) then
-      local v = chk[0]
-      -- [0] бывает 1/0 и true/false — нормализуем
-      local on = (v == true) or (v == 1)
-      SETTINGS.noStraights = on
-      settingsDirty = true
-      settingsChangedAt = os.clock()
-    end
-  else
-    -- ФОЛБЭК: если BoolPtr недоступен — кнопка вместо галочки.
-    -- Юзер должен получить РАБОТАЮЩИЙ переключатель в любом случае.
-    local label = SETTINGS.noStraights and "Прямые: ВЫКЛ (убраны)" or "Прямые: ВКЛ (есть)"
-    if im.Button(label) then
-      SETTINGS.noStraights = not SETTINGS.noStraights
-      NO_STRAIGHT_PTR = nil
-      settingsDirty = true
-      settingsChangedAt = os.clock()
-    end
-  end
-  -- ПАРАМЕТР ДЛИНЫ: показываем ВСЕГДА, а не только при включённой галочке.
-  -- Юзер: "ты говорил про параметр длины прямых участков — его нет".
-  -- Раньше он появлялся только при включённой галочке, и его не было видно.
-  sliderInt("noStraightMaxLen", "Макс. длина прямой (м)", 25, 200)
-  end -- not driftMode
-
   im.Separator()
-  -- ==== ДРИФТ ====
-  -- Справа от "убрать прямые" - вторая галочка. Включает режим перекладок:
-  -- ни одного прямого участка, направление чередуется, радиус из ползунка.
-  if not DRIFT_PTR then
-    local ok, p0 = pcall(im.BoolPtr, SETTINGS.driftMode and true or false)
-    DRIFT_PTR = ok and p0 or nil
-  end
-  local dchk = DRIFT_PTR
-  if dchk then
-    if im.Checkbox("Дрифт", dchk) then
-      local v = dchk[0]
-      SETTINGS.driftMode = (v == true) or (v == 1)
-      -- ВЗАИМОИСКЛЮЧЕНИЕ (юзер: "нажав 437C пропали остальные галочки").
-      -- Режимы правят ОДНУ И ТУ ЖЕ трассу и не могут работать вместе:
-      -- генератор проверяет 437C первым, дрифт бы просто не сработал.
-      -- Теперь галочки ВСЕГДА на месте, а включение одной честно выключает
-      -- другую (и снимает её чекбокс, чтобы не было "включено две").
-      if SETTINGS.driftMode then
-        SETTINGS.mode437C = false
-        if C437_PTR then pcall(function() C437_PTR[0] = 0 end) end
-      end
-      settingsDirty = true
-      settingsChangedAt = os.clock()
-    end
-  else
-    local label = SETTINGS.driftMode and "Дрифт: ВКЛ" or "Дрифт: выкл"
-    if im.Button(label) then
-      SETTINGS.driftMode = not SETTINGS.driftMode
-      if SETTINGS.driftMode then SETTINGS.mode437C = false end
-      DRIFT_PTR = nil
-      settingsDirty = true
-      settingsChangedAt = os.clock()
-    end
-  end
-  -- ПОЛЗУНОК РАДИУСА: 25..1000 м, каждый поворот РОВНО 180 градусов.
-  -- 25 - подтверждённый юзером минимум ("25м это предел для угла разворота"),
-  -- 1000 - его же максимум.
-  -- Рядом показывается СКОРОСТЬ ДУГИ, посчитанная по его замерам
-  -- (52-55 при 25, 80-82 при 50, 102-105 при 100 км/ч - скорость ВОЗДУХА).
-  if SETTINGS.driftMode then
-    sliderInt("driftRadius", "Радиус дуг (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
-    local R = SETTINGS.driftRadius
-    -- ТОЧНАЯ ПОДСТРОЙКА: ползунок мышью округляет до пикселя, кнопки - ровно 1 м.
-    im.SameLine()
-    if im.Button("-1##radius") then
-      SETTINGS.driftRadius = clamp(R-1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
-      settingsDirty = true; settingsChangedAt = os.clock()
-      R = SETTINGS.driftRadius
-    end
-    im.SameLine()
-    if im.Button("+1##radius") then
-      SETTINGS.driftRadius = clamp(R+1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
-      settingsDirty = true; settingsChangedAt = os.clock()
-      R = SETTINGS.driftRadius
-    end
-    -- БЫЛО ЧЁРНОЕ ОКНО: im.Text() в ImGui принимает printf-ФОРМАТ.
-    -- Готовая строка со "%.0f" внутри уходила в формат ВТОРОЙ раз, ImGui
-    -- пытался прочитать спецификатор без аргумента -> segfault/чёрный
-    -- квадрат. Правильно: TextUnformatted с ОДНИМ аргументом (второй крашит).
-    local L = math.floor(R * math.pi + 0.5)
-    local v = driftSpeedForRadius(R)
-    pcall(function()
-      im.TextUnformatted("R "..tostring(math.floor(R+0.5))
-        .." м | секция "..tostring(L).." м | разворот 180° | дуга "
-        ..tostring(math.floor(v+0.5)).." км/ч")
-    end)
-    -- ПРЕДУПРЕЖДЕНИЕ О ПЕРЕКРЫТИИ ГАЗОНОВ (скрины 21/22/24).
-    -- При развороте 180 дорога идёт челноком с шагом 2R. Коридор одной
-    -- дороги = асфальт 9 + обочины 5 + газон 40 = 54 м. Если 2R < 54,
-    -- газоны соседних проходов накладываются: стена леса встаёт на чужой
-    -- газон, деревья лезут к чужой обочине.
-    -- Порог 2R>=54 -> R>=27. При R=25 (минимум юзера) перекрытие 4 м -
-    -- поэтому предупреждение остаётся, но это НЕ ошибка: юзер выбрал 25.
-    local pitch = 2 * R
-    local corridor = 4.5*2 + 2.5*2 + 20*2
-    if pitch < corridor then
-      pcall(function()
-        im.TextUnformatted("! газоны проходов перекрываются на "
-          ..tostring(math.floor(corridor-pitch+0.5)).." м (шаг 2R="
-          ..tostring(math.floor(pitch))..", коридор "
-          ..tostring(math.floor(corridor))..")")
-      end)
-    end
-  end
+  -- ============================================================
+  -- РЕЖИМЫ ДОРОГИ - ГАЛОЧКИ ВВЕРХУ ОКНА.
+  -- ЮЗЕР: "кнопку 437C с включенной галочкой видишь? я тоже нет, а она нужна".
+  -- Галочки стояли В САМОМ НИЗУ: окно 520 px, а контент длиннее - до них
+  -- надо было прокручивать, и выглядело как "пропали". Теперь они сразу под
+  -- полем сида, до всех ползунков мира.
+  -- ============================================================
 
-  -- ==== 437C ====
-  -- Отдельный вариант дороги: ни одной прямой, каждый поворот 30..180 по
-  -- "антикоронному" закону (края втрое чаще середины, соседи чередуются),
-  -- радиус 25..500 "короной", наклон только асфальта 0..20.
-  -- СВОЙ СИД: у режима собственный поток hash437, независимый от общего.
-  im.Separator()
+  -- --- 437C ---
   if not C437_PTR then
-    local ok, p0 = pcall(im.BoolPtr, SETTINGS.mode437C and true or false)
-    C437_PTR = ok and p0 or nil
+    local okP, p0 = pcall(im.BoolPtr, SETTINGS.mode437C and true or false)
+    C437_PTR = okP and p0 or nil
   end
   local c437chk = C437_PTR
   if c437chk then
@@ -2242,7 +2125,7 @@ local function renderSettingsContents()
       local v = c437chk[0]
       SETTINGS.mode437C = (v == true) or (v == 1)
       if SETTINGS.mode437C then
-        -- взаимоисключающие режимы: дрифт и 437C правят одну и ту же трассу
+        -- режимы правят одну трассу - включаем строго по одному
         SETTINGS.driftMode = false
         if DRIFT_PTR then pcall(function() DRIFT_PTR[0] = 0 end) end
       end
@@ -2254,7 +2137,6 @@ local function renderSettingsContents()
     if im.Button(label) then
       SETTINGS.mode437C = not SETTINGS.mode437C
       if SETTINGS.mode437C then SETTINGS.driftMode = false end
-      C437_PTR = nil
       settingsDirty = true
       settingsChangedAt = os.clock()
     end
@@ -2267,16 +2149,15 @@ local function renderSettingsContents()
     sliderInt("c437BankMax", "Наклон до (град)", 0, 45)
     pcall(function()
       im.TextUnformatted("поворот "..tostring(SETTINGS.c437AngleMin).."-"
-        ..tostring(SETTINGS.c437AngleMax)
-        .."° | R "..tostring(SETTINGS.c437RadiusMin).."-"
-        ..tostring(SETTINGS.c437RadiusMax)
-        .." м | наклон до "..tostring(SETTINGS.c437BankMax).."°")
+        ..tostring(SETTINGS.c437AngleMax).."° | R "
+        ..tostring(SETTINGS.c437RadiusMin).."-"
+        ..tostring(SETTINGS.c437RadiusMax).." м | наклон до "
+        ..tostring(SETTINGS.c437BankMax).."°")
     end)
-    -- СВОЙ СИД 437C: отдельное поле, подпись "Сид 437C".
     if not C437_SEED_BUF then C437_SEED_BUF = im.ArrayChar(24, "") end
     im.Text("Сид 437C")
     im.SameLine()
-    local okIn437 = pcall(function()
+    pcall(function()
       local ffiOk, ffi = pcall(require, "ffi")
       if not ffiOk then error("ffi") end
       if im.InputText("##seed437", C437_SEED_BUF, im.GetLengthArrayCharPtr(C437_SEED_BUF)) then
@@ -2285,14 +2166,13 @@ local function renderSettingsContents()
           SETTINGS.c437SeedFixed = math.floor(v)
           SETTINGS.c437Seed = SETTINGS.c437SeedFixed
           clearC437Cache()
-          M.regenerate(SETTINGS.seed)   -- пересобрать трассу с новым сидом 437C
+          M.regenerate(SETTINGS.seed)
         elseif ffi.string(C437_SEED_BUF) == "" then
           SETTINGS.c437SeedFixed = nil
           clearC437Cache()
         end
       end
     end)
-    if not okIn437 then im.Text("(нет поля ввода)") end
     im.SameLine()
     if im.Button("сброс##437") then
       SETTINGS.c437SeedFixed = nil
@@ -2306,9 +2186,62 @@ local function renderSettingsContents()
     end
   end
 
-  -- ==== СВОИ СИДЫ ДЛЯ ДРИФТА И "УБРАТЬ ПРЯМЫЕ" ====
-  -- (юзер: "у каждой галочки свои параметры, и сид")
+  -- --- ДРИФТ ---
+  if not DRIFT_PTR then
+    local okP, p0 = pcall(im.BoolPtr, SETTINGS.driftMode and true or false)
+    DRIFT_PTR = okP and p0 or nil
+  end
+  local dchk = DRIFT_PTR
+  if dchk then
+    if im.Checkbox("Дрифт", dchk) then
+      local v = dchk[0]
+      SETTINGS.driftMode = (v == true) or (v == 1)
+      if SETTINGS.driftMode then
+        SETTINGS.mode437C = false
+        if C437_PTR then pcall(function() C437_PTR[0] = 0 end) end
+      end
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  else
+    local label = SETTINGS.driftMode and "Дрифт: ВКЛ" or "Дрифт: выкл"
+    if im.Button(label) then
+      SETTINGS.driftMode = not SETTINGS.driftMode
+      if SETTINGS.driftMode then SETTINGS.mode437C = false end
+      settingsDirty = true
+      settingsChangedAt = os.clock()
+    end
+  end
   if SETTINGS.driftMode then
+    sliderInt("driftRadius", "Радиус дуг (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+    local R = SETTINGS.driftRadius
+    im.SameLine()
+    if im.Button("-1##radius") then
+      SETTINGS.driftRadius = clamp(R-1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+      settingsDirty = true; settingsChangedAt = os.clock()
+      R = SETTINGS.driftRadius
+    end
+    im.SameLine()
+    if im.Button("+1##radius") then
+      SETTINGS.driftRadius = clamp(R+1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+      settingsDirty = true; settingsChangedAt = os.clock()
+      R = SETTINGS.driftRadius
+    end
+    local L = math.floor(R * math.pi + 0.5)
+    local v = driftSpeedForRadius(R)
+    pcall(function()
+      im.TextUnformatted("R "..tostring(math.floor(R+0.5))
+        .." м | секция "..tostring(L).." м | разворот 180° | дуга "
+        ..tostring(math.floor(v+0.5)).." км/ч")
+    end)
+    local pitch = 2 * R
+    local corridor = 4.5*2 + 2.5*2 + 20*2
+    if pitch < corridor then
+      pcall(function()
+        im.TextUnformatted("! газоны проходов перекрываются на "
+          ..tostring(math.floor(corridor-pitch+0.5)).." м")
+      end)
+    end
     if not DRIFT_SEED_BUF then DRIFT_SEED_BUF = im.ArrayChar(24, "") end
     im.Text("Сид дрифта")
     im.SameLine()
@@ -2316,9 +2249,9 @@ local function renderSettingsContents()
       local ffiOk, ffi = pcall(require, "ffi")
       if not ffiOk then error("ffi") end
       if im.InputText("##seeddrift", DRIFT_SEED_BUF, im.GetLengthArrayCharPtr(DRIFT_SEED_BUF)) then
-        local v = tonumber(ffi.string(DRIFT_SEED_BUF))
-        if v and v >= 1 and v <= 2147483646 then
-          SETTINGS.driftSeedFixed = math.floor(v)
+        local vv = tonumber(ffi.string(DRIFT_SEED_BUF))
+        if vv and vv >= 1 and vv <= 2147483646 then
+          SETTINGS.driftSeedFixed = math.floor(vv)
           SETTINGS.driftSeed = SETTINGS.driftSeedFixed
           M.regenerate(SETTINGS.seed)
         elseif ffi.string(DRIFT_SEED_BUF) == "" then
@@ -2337,35 +2270,66 @@ local function renderSettingsContents()
       M.regenerate()
     end
   end
-  if SETTINGS.noStraights then
-    if not NS_SEED_BUF then NS_SEED_BUF = im.ArrayChar(24, "") end
-    im.Text("Сид прямых")
-    im.SameLine()
-    pcall(function()
-      local ffiOk, ffi = pcall(require, "ffi")
-      if not ffiOk then error("ffi") end
-      if im.InputText("##seedns", NS_SEED_BUF, im.GetLengthArrayCharPtr(NS_SEED_BUF)) then
-        local v = tonumber(ffi.string(NS_SEED_BUF))
-        if v and v >= 1 and v <= 2147483646 then
-          SETTINGS.nsSeedFixed = math.floor(v)
-          SETTINGS.nsSeed = SETTINGS.nsSeedFixed
-          M.regenerate(SETTINGS.seed)
-        elseif ffi.string(NS_SEED_BUF) == "" then
-          SETTINGS.nsSeedFixed = nil
-        end
+
+  -- --- УБРАТЬ ПРЯМЫЕ ---
+  if not SETTINGS.driftMode and not SETTINGS.mode437C then
+    if not NO_STRAIGHT_PTR then
+      local okP, p0 = pcall(im.BoolPtr, SETTINGS.noStraights and true or false)
+      NO_STRAIGHT_PTR = okP and p0 or nil
+    end
+    local chk = NO_STRAIGHT_PTR
+    if chk then
+      if im.Checkbox("Убрать прямые участки", chk) then
+        local v = chk[0]
+        SETTINGS.noStraights = (v == true) or (v == 1)
+        settingsDirty = true
+        settingsChangedAt = os.clock()
       end
-    end)
-    im.SameLine()
-    if im.Button("сброс##ns") then
-      SETTINGS.nsSeedFixed = nil
+    else
+      local label = SETTINGS.noStraights and "Прямые: ВЫКЛ" or "Прямые: ВКЛ"
+      if im.Button(label) then
+        SETTINGS.noStraights = not SETTINGS.noStraights
+        NO_STRAIGHT_PTR = nil
+        settingsDirty = true
+        settingsChangedAt = os.clock()
+      end
+    end
+    sliderInt("noStraightMaxLen", "Макс. длина прямой (м)", 25, 200)
+    if SETTINGS.noStraights then
+      if not NS_SEED_BUF then NS_SEED_BUF = im.ArrayChar(24, "") end
+      im.Text("Сид прямых")
+      im.SameLine()
       pcall(function()
-        local ffi = require("ffi")
-        local b = ffi.cast("char*", NS_SEED_BUF)
-        if b then b[0] = 0 end
+        local ffiOk, ffi = pcall(require, "ffi")
+        if not ffiOk then error("ffi") end
+        if im.InputText("##seedns", NS_SEED_BUF, im.GetLengthArrayCharPtr(NS_SEED_BUF)) then
+          local vv = tonumber(ffi.string(NS_SEED_BUF))
+          if vv and vv >= 1 and vv <= 2147483646 then
+            SETTINGS.nsSeedFixed = math.floor(vv)
+            SETTINGS.nsSeed = SETTINGS.nsSeedFixed
+            M.regenerate(SETTINGS.seed)
+          elseif ffi.string(NS_SEED_BUF) == "" then
+            SETTINGS.nsSeedFixed = nil
+          end
+        end
       end)
-      M.regenerate()
+      im.SameLine()
+      if im.Button("сброс##ns") then
+        SETTINGS.nsSeedFixed = nil
+        pcall(function()
+          local ffi = require("ffi")
+          local b = ffi.cast("char*", NS_SEED_BUF)
+          if b then b[0] = 0 end
+        end)
+        M.regenerate()
+      end
     end
   end
+
+  im.Separator()
+  -- ==== МИР ====
+  sliderInt("treeDensity", "Плотность деревьев", 0, 10)
+  sliderInt("chunksEachSide", "Чанков в каждую сторону", 2, 16)
 end
 
 -- Окно настроек: по умолчанию ЗАКРЫТО. Открывается кнопкой в меню
