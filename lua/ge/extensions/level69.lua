@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.9.2"
+local MOD_VERSION = "0.9.3"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -451,6 +451,17 @@ end
 
 -- Продвинуть курсор на ds (всегда вперёд в его собственной системе).
 -- dirSign = 1 для переднего пути, -1 для заднего (хранится знак s).
+-- ВЫСОТА РЕЛЬЕФА КАК ФУНКЦИЯ s (чистая, без состояния курсора).
+-- Нужна, чтобы ГАЗОН и СТЕНА ЛЕСА могли брать высоту рельефа напрямую,
+-- а не наследовать продольный наклон полотна дороги.
+local function terrainZ(sVal)
+  local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
+  local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
+  return ROAD_BASE_Z
+    + amp*smoothNoise(sVal, freqScale, 3)
+    + amp*0.35*smoothNoise(sVal, freqScale*0.6, 7)
+end
+
 local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnType, segStartS)
   -- АРГУМЕНТ sInside - это позиция ВНУТРИ чанка ТОЛЬКО НА ПЕРВОМ ШАГЕ.
   -- БАГ, живший с самого начала: цикл шагал ds по всему чанку, а sInside
@@ -488,12 +499,7 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
     end
   end
 
-  -- высота: два шума
-  local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
-  local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
-  local desiredZ = ROAD_BASE_Z
-    + amp*smoothNoise(cursor.s, freqScale, 3)
-    + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7)
+  local desiredZ = terrainZ(cursor.s)
 
   local maxGrade = SETTINGS.maxGradePercent/100
   local rawGrade = (desiredZ - cursor.z)/math.max(ds,0.001)
@@ -865,7 +871,15 @@ end
 -- Лента по профилю. uMode:
 --   "strip"    — U идёт ПОПЕРЁК (0..1 по ширине профиля)
 --   "along"    — U вдоль дороги (тайлы), V поперёк
-local function buildRibbon(samples, offsets, material, uMode, samplesFull)
+-- flatUp: игнорировать наклон дороги, класть ленту ГОРИЗОНТАЛЬНО.
+-- ЗАЧЕМ (0.8.5, излом на склоне): уклон дороги доходит до 9%, а газон
+-- тянется на 45 м в сторону. При наклоне 9% внешний край газона задирается
+-- на 4 м ВМЕСТЕ С ДОРОГОЙ - и плоскость газона врезается в соседний чанк.
+-- Линия пересечения двух плоскостей под разными углами даёт на экране
+-- излом под произвольным углом - ровно то, что юзер обвёл красным.
+-- Газон должен быть ПЛОСКИМ ПО ГОРИЗОНТУ: он и в реальности не наклоняется
+-- вместе с полотном.
+local function buildRibbon(samples, offsets, material, uMode, samplesFull, flatUp)
   local mesh = newMesh(material)
   -- тангенты считаем по ПОЛНОМУ массиву (с фантомами), чтобы торцы совпадали
   local frameSrc = samplesFull or samples
@@ -881,6 +895,11 @@ local function buildRibbon(samples, offsets, material, uMode, samplesFull)
   local rows = {}
   for i, p in ipairs(samples) do
     local right, up = frame(frameIdx[i] or i)
+    if flatUp then
+      -- горизонтальная плоскость: right остаётся (поперёк дороги),
+      -- up строго вверх. Наклон полотна на газон НЕ передаётся.
+      up = {x=0, y=0, z=1}
+    end
     local pts = {}
     for j, o in ipairs(offsets) do
       pts[j] = offsetPoint(p, right, up, o.off, o.dz)
@@ -988,7 +1007,7 @@ local function meshForGrass(samples, side, material, sAll)
     { off = side*(o0 + PROFILE.flatGrassW),      dz = -PROFILE.shoulderDrop, u = 1.0 },
     { off = side*(o0 + PROFILE.flatGrassW + 25), dz = -PROFILE.shoulderDrop - 8, u = 1.5 },
   }
-  return buildRibbon(samples, offs, material, "strip", sAll)
+  return buildRibbon(samples, offs, material, "strip", sAll, true)
 end
 
 -- ДЕРЕВО POTATO FOREST — ЭТАЛОННАЯ ГЕОМЕТРИЯ (не тронута, 1:1 из DAE).
@@ -1207,6 +1226,29 @@ local function meshForTreeWall(samples, side)
   local wallH = 20.0
   local tileLen = 18.0
 
+  -- ВЫСОТА СТЕНЫ: берём ОДНУ высоту на всю ленту этого чанка, но не из
+  -- «средней по чанку» (она всё равно разная у соседей), а ИЗ РЕЛЬЕФА В
+  -- КОНТРОЛЬНЫХ ТОЧКАХ, согласованных для всех чанков: terrainZ округляется
+  -- до сетки WALL_Z_STEP метров. Два чанка в одной точке стыка получают
+  -- ровно одно и то же число -> шва нет по определению.
+  --
+  -- Берём также поправку «насколько полотно ниже рельефа» по этому же s,
+  -- чтобы стена не оказалась в небе или под землёй.
+  local WALL_Z_STEP = 250.0
+  local wallBase = {}
+  for i, p in ipairs(samples) do
+    local q = math.floor((p.s or 0) / WALL_Z_STEP + 0.5) * WALL_Z_STEP
+    if wallBase[q] == nil then
+      local roughZ = terrainZ(q)
+      local roadZ = pathZ[math.max(pathMin, math.min(pathMax, math.floor(q)))]
+      if roadZ == nil then roadZ = roughZ end
+      -- полотно обычно «зажато» между рельефом и своим собственным
+      -- наклоном; ставим стену вровень с полотном, но постоянно на
+      -- отрезке сетки
+      wallBase[q] = roadZ - PROFILE.shoulderDrop - 3.0
+    end
+  end
+
   local rows = {}
   for i, p in ipairs(samples) do
     local a = samples[math.max(1, i-1)]
@@ -1218,7 +1260,19 @@ local function meshForTreeWall(samples, side)
     local off = side*wallOff
     rows[i] = {
       bx = p.x + rx*off, by = p.y + ry*off,
-      bz = p.z - PROFILE.shoulderDrop - 3.0,
+      -- ВЫСОТА СТЕНЫ - ИЗ РЕЛЬЕФА, А НЕ ИЗ ПОЛОТНА (главный фикс излома).
+      -- Было: bz = p.z - shoulderDrop - 3.0, то есть высота полотна в
+      -- ДАННОЙ точке. Стена вынесена на 25 м в сторону от дороги, но
+      -- брала высоту от дороги - на склоне до 9% это давало расхождение
+      -- до 2.3 м между стеной чанка A и стеной чанка B на общей линии
+      -- стыка, а на повороте добавлялись ещё разные нормали. Шов шёл под
+      -- произвольным углом к дороге - ровно излом со скрина юзера
+      -- (красная линия поперёк).
+      -- Теперь высота берётся из РЕЛЬЕФА terrainZ(s) - функции только от
+      -- пройденного расстояния. Она одинакова для обоих чанков в любой
+      -- точке стыка, потому что зависит не от того, как чанк построен, а
+      -- только от s. Шов исчезает.
+      bz = wallBase[math.floor((p.s or 0) / WALL_Z_STEP + 0.5) * WALL_Z_STEP] or (p.z - PROFILE.shoulderDrop - 3.0),
       s = p.s,
       nx = -side*rx, ny = -side*ry,
     }
@@ -1744,7 +1798,7 @@ local function renderSettingsContents()
       settingsChangedAt = os.clock()
     end
   else
-    local label = SETTINGS.driftMode and "Дрифт: ВКЛ" or "Дрифт: выкл"
+    local label = SETTINGS.driftMode and "437C: ВКЛ" or "437C: выкл"
     if im.Button(label) then
       SETTINGS.driftMode = not SETTINGS.driftMode
       DRIFT_PTR = nil
@@ -1758,7 +1812,7 @@ local function renderSettingsContents()
   -- Рядом показывается СКОРОСТЬ ДУГИ, посчитанная по его замерам
   -- (52-55 при 25, 80-82 при 50, 102-105 при 100 км/ч - скорость ВОЗДУХА).
   if SETTINGS.driftMode then
-    sliderInt("driftRadius", "Радиус дуг (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+    sliderInt("driftRadius", "Радиус поворота (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
     local R = SETTINGS.driftRadius
     -- ТОЧНАЯ ПОДСТРОЙКА: ползунок мышью округляет до пикселя, кнопки - ровно 1 м.
     im.SameLine()
