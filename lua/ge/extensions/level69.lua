@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.9"
+local MOD_VERSION = "0.9.0"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -122,6 +122,12 @@ for k,v in pairs(CFG) do SETTINGS[k] = v end
 -- ============================================================
 local active = false
 local chunks = {}            -- index -> {object, s0, s1, meshes}
+-- FORWARD DECLARATION: rebuildDirtyChunks определена ниже (после buildChunk),
+-- но вызывается ИЗ buildChunk. Без этого объявления имя в момент вызова было
+-- nil, pcall(rebuildDirtyChunks, ...) молча падал, и меши НИКОГДА не
+-- пересобирались после подъёма мостов - из-за этого дорога и шла "внутри
+-- чанков" (в логе игрока: "перестроено чанков" 0 раз).
+local rebuildDirtyChunks
 local pathPoints = {}        -- упорядоченные точки центральной линии {x,y,z,s,heading,grade,bank}
 local nextS = 0              -- путь, до которого уже досчитана линия (вперёд)
 local prevS = 0              -- назад
@@ -916,101 +922,83 @@ end
 --     RAMP метров.
 --  4) Всё делается СРАЗУ по всему массиву и больше не пересчитывается,
 --     пока не будет rebuild (там path и так обнуляется).
-local function applyBridges()
-  if not SETTINGS.enableBridges then return 0 end
-  local CLR = tonumber(SETTINGS.bridgeClearance) or 9.0
-  local MIN_GAP = 120          -- ближе по s не считаем самопересечением (м)
-  local CROSS_R = 18.0         -- радиус "дороги пересекаются" (м)
-  local RAMP = 150.0           -- длина плавного подъёма/спуска (м)
+-- ============================================================
+-- ПРОЕЗД НАД СОБОЙ (МОСТЫ)
+-- ============================================================
+-- Дебаунс и защита от рекурсии - ГЛАВНЫЙ ФИКС ФРИЗОВ.
+-- В логе игрока applyBridges вызвана 1111 раз за 175 секунд (каждые 0.157 с).
+-- Замер: один вызов на 6000 точек = ~500 мс. Это ~550 секунд чистого CPU за
+-- сессию; игра успевала отрисовать 8-12 кадров в секунду - те самые "жирные
+-- кадры" (FPS 16.9 при avg 108.5 на скрине юзера).
+-- Теперь: не чаще раза в BRIDGE_MIN_INTERVAL и никогда изнутри себя
+-- (rebuildDirtyChunks -> buildChunk -> applyBridges давал рекурсию).
+local BRIDGE_MIN_INTERVAL = 2.0
+local bridgeBusy = false
+local bridgeSkipUntil = 0
+local bridgePending = false
 
-  -- карта: ячейка 20 м -> список s
-  local cell = 20
+-- ВНУТРЕННЯЯ ЧАСТЬ (может падать - обёрнута в pcall выше).
+local function applyBridgesInner()
+  local CLR   = tonumber(SETTINGS.bridgeClearance) or 9.0
+  local MIN_GAP = 120      -- ближе по s не считаем самопересечением (м)
+  local CROSS_R = 18.0     -- радиус "дорога сама себя пересекает" (м)
+  local RAMP  = 150.0      -- длина плавного подъёма/спуска (м)
+  local cell  = 20         -- ячейка пространственной сетки
+
+  -- ---------- сетка по позиции ----------
   local grid = {}
   for sv = pathMin, pathMax do
-    if pathX[sv] then
-      local k = math.floor(pathX[sv]/cell)..","..math.floor(pathY[sv]/cell)
-      grid[k] = grid[k] or {}
-      table.insert(grid[k], sv)
+    local x = pathX[sv]
+    if x then
+      local k = math.floor(x/cell)..","..math.floor(pathY[sv]/cell)
+      local g = grid[k]
+      if not g then g = {}; grid[k] = g end
+      g[#g+1] = sv
     end
   end
 
-  -- ------------------------------------------------------------
-  -- ИТЕРАТИВНЫЙ ПОДЪЁМ ОТ ЧИСТЫХ ВЫСОТ (rawZ).
-  --
-  -- История бага: раньше pathZ служил и рабочим, и результатом. При
-  -- повторном вызове (buildChunk делает его на каждом росте пути) подъёмы
-  -- НАКАПЛИВАЛИСЬ, а сравнение "кто выше" шло по уже поднятым точкам.
-  -- Теперь есть rawZ - единственный источник истины.
-  --
-  -- Зачем итерации: "колокол" шириной RAMP поднимает не только сам верхний
-  -- проход, но и соседние метры дороги. После подъёма надо заново перемерить
-  -- просветы и, если где-то стало меньше CLR, досыпать. Досыпаем ОТ rawZ
-  -- (set, а не add) - поэтому лишнего не накапливается никогда.
-  local lifts = {}
-  local MAX_ITER = 10
-  local it = 0
-
-  -- профиль подъёма в точке, при заданных lifts
-  local function liftAt(sv)
-    local best = 0
-    for s0, amp in pairs(lifts) do
-      local d = math.abs(sv - s0)
-      if d <= RAMP then
-        local dv = amp * smooth01(1 - d/RAMP)
-        if dv > best then best = dv end
-      end
+  -- ---------- 1) связные компоненты пересечений (union-find) ----------
+  -- UNION-FIND с ПОЛНЫМ сжатием путей.
+  -- Встроенный while-поиск без сжатия на длинных цепочках (одна дорога может
+  -- связать сотни точек) вырождался в O(depth) НА КАЖДУЮ проверку - именно
+  -- это давало 222 мс на пересчёт. Теперь путь сжимается к корню сразу.
+  local parent, rank = {}, {}
+  local function find(a)
+    local root = a
+    while parent[root] ~= root do root = parent[root] end
+    -- сжатие: все узлы цепочки сразу на корень
+    while parent[a] ~= root do
+      local nx = parent[a]
+      parent[a] = root
+      a = nx
     end
-    return best
+    return root
   end
-
-  -- записать pathZ = rawZ + liftAt по всему диапазону; вернуть (n, lo, hi)
-  local function writeFromLifts()
-    local n, chLo, chHi = 0, nil, nil
-    for sv = pathMin, pathMax do
-      if rawZ[sv] ~= nil then
-        local after = rawZ[sv] + liftAt(sv)
-        if pathZ[sv] == nil or math.abs(after - pathZ[sv]) > 1e-4 then
-          n = n + 1
-          if chLo == nil or sv < chLo then chLo = sv end
-          if chHi == nil or sv > chHi then chHi = sv end
-        end
-        pathZ[sv] = after
-      end
-    end
-    return n, chLo, chHi
+  for sv = pathMin, pathMax do
+    if pathX[sv] then parent[sv] = sv end
   end
-
-  -- пересчитать lifts по текущим pathZ: для каждой пары верхний обязан быть
-  -- на CLR выше нижнего. Берём МАКСИМУМ требуемого, а не сумму.
-  local function recompute()
-    local req = {}
-    for sv = pathMin, pathMax do
-      if pathX[sv] then
-        local cx = math.floor(pathX[sv]/cell)
-        local cy = math.floor(pathY[sv]/cell)
-        for ox = -1, 1 do
-          for oy = -1, 1 do
-            local lst = grid[(cx+ox)..","..(cy+oy)]
-            if lst then
-              for _, s2 in ipairs(lst) do
-                if math.abs(s2 - sv) > MIN_GAP then
-                  local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
-                  if dx*dx + dy*dy < CROSS_R*CROSS_R then
-                    -- ДЕТЕРМИНИРОВАННАЯ ИЕРАРХИЯ: нижним считается проход с
-                    -- МЕНЬШИМ s (тем, что построен раньше), верхним - с большим.
-                    -- Раньше выбирали "кто выше по текущей z". Пока высоты
-                    -- равны (первая итерация), сравнение уходило то в одну, то
-                    -- в другую сторону, и ОБА прохода поднимались друг над
-                    -- другом до потолка (наблюдали 39.98 и 40.00 у обоих -
-                    -- дорога в небо на ровном месте).
-                    -- Теперь роли фиксированы: sМеньше = низ, sБольше = верх.
-                    local loS, hiS
-                    if sv < s2 then loS, hiS = sv, s2 else loS, hiS = s2, sv end
-                    -- низ всегда от базовой высоты (его не поднимаем специально,
-                    -- но колокол соседа может его задеть - учитываем это)
-                    local loZeff = rawZ[loS] or pathZ[loS]
-                    local want = loZeff + CLR - rawZ[hiS]   -- сколько нужно ОТ БАЗЫ
-                    if want > (req[hiS] or 0) then req[hiS] = want end
+  for sv = pathMin, pathMax do
+    local x = pathX[sv]
+    if x then
+      local cx = math.floor(x/cell)
+      local cy = math.floor(pathY[sv]/cell)
+      for ox = -1, 1 do
+        local gx = cx + ox
+        for oy = -1, 1 do
+          local g = grid[gx..","..(cy+oy)]
+          if g then
+            for i = 1, #g do
+              local s2 = g[i]
+              if s2 > sv and (s2 - sv) > MIN_GAP then
+                local dx, dy = x - pathX[s2], pathY[sv] - pathY[s2]
+                if dx*dx + dy*dy < CROSS_R*CROSS_R then
+                  local ra, rb = find(sv), find(s2)
+                  if ra ~= rb then
+                    -- union по рангу: дерево остаётся плоским
+                    local rka, rkb = rank[ra] or 0, rank[rb] or 0
+                    if rka < rkb then parent[ra] = rb
+                    elseif rka > rkb then parent[rb] = ra
+                    else parent[rb] = ra; rank[ra] = rka + 1 end
                   end
                 end
               end
@@ -1019,177 +1007,136 @@ local function applyBridges()
         end
       end
     end
-    return req
   end
 
-  -- ============================================================
-  -- ПОСЛОЙНАЯ РАЗВЯЗКА (единственно верная модель этой задачи).
-  --
-  -- Раньше всё крутилось вокруг пар "эта точка выше той". На реальных
-  -- картах в одно пятно сходятся ТРИ и больше проходов, и попарное правило
-  -- начинает противоречить само себе: точка A выше B (в одной паре), но
-  -- ниже C (в другой), и любое решение ломает какую-то пару. Из-за этого
-  -- то 3000 врезаний, то дорога улетала на +240 м.
-  --
-  -- Поэтому не пары, а КЛАСТЕРЫ: точки, попавшие в круг CROSS_R друг
-  -- друга, слипаются в один узел. Внутри узла дорога физически не может
-  -- быть на одной высоте, значит проходы надо аккуратно РАЗЛОЖИТЬ по
-  -- уровням: самый низкий остаётся у земли, следующий ровно на CLR выше,
-  -- и т.д. Это ровно то, что делает настоящая развязка.
-  --
-  -- Ключевая деталь, которой не хватало: группируем по СВЯЗНОСТИ (union-find),
-  -- а не по "парам". Один проход может тянуться через несколько пересечений -
-  -- тогда его точки попадают в один узел, и он получает высоту, согласованную
-  -- со всеми своими пересечениями сразу.
-  local parent = {}
-  local function find_(a)
-    while parent[a] and parent[a] ~= a do
-      parent[a] = parent[parent[a]] or parent[a]
-      a = parent[a]
-    end
-    return a
-  end
-  local function union_(a, b)
-    local ra, rb = find_(a), find_(b)
-    if ra ~= rb then parent[rb] = ra end
-  end
-
-  -- 1) все пары реальных пересечений -> union
-  local pairsList = {}
+  -- ---------- 2) компоненты -> проходы -> лестница по высоте ----------
+  local comp = {}
   for sv = pathMin, pathMax do
-    if pathX[sv] then
-      parent[sv] = parent[sv] or sv
-      local cx = math.floor(pathX[sv]/cell)
-      local cy = math.floor(pathY[sv]/cell)
-      for ox = -1, 1 do
-        for oy = -1, 1 do
-          local lst = grid[(cx+ox)..","..(cy+oy)]
-          if lst then
-            for _, s2 in ipairs(lst) do
-              if s2 > sv and math.abs(s2 - sv) > MIN_GAP then
-                local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
-                if dx*dx + dy*dy < CROSS_R*CROSS_R then
-                  union_(sv, s2)
-                  pairsList[#pairsList+1] = {sv, s2}
-                end
-              end
-            end
-          end
-        end
-      end
+    if parent[sv] then
+      local r = find(sv)
+      local c = comp[r]
+      if not c then c = {}; comp[r] = c end
+      c[#c+1] = sv
     end
-  end
-
-  -- 2) собираем компоненты; внутри компоненты - "проходы" (куски s,
-  -- идущие подряд). Точки одного прохода НЕ разводим по уровням: это одна
-  -- и та же дорога, её высота задаётся общим подъёмом.
-  local compMembers = {}
-  for sv in pairs(parent) do
-    local r = find_(sv)
-    compMembers[r] = compMembers[r] or {}
-    compMembers[r][#compMembers[r]+1] = sv
-  end
-
-  local function splitPasses(list)
-    table.sort(list)
-    local passes = {}
-    local cur = {list[1]}
-    for i = 2, #list do
-      if list[i] - list[i-1] > MIN_GAP then
-        passes[#passes+1] = cur
-        cur = {list[i]}
-      else
-        cur[#cur+1] = list[i]
-      end
-    end
-    if cur[1] then passes[#passes+1] = cur end
-    return passes
   end
 
   local lifts = {}
-  local found = 0
-  for _, members in pairs(compMembers) do
-    local passes = splitPasses(members)
-    if #passes >= 2 then
-      -- средняя базовая высота каждого прохода
-      local info = {}
-      for pi, pts in ipairs(passes) do
-        local sum = 0
-        for _, sv in ipairs(pts) do sum = sum + (rawZ[sv] or 0) end
-        info[pi] = {pts = pts, z = sum / #pts, mid = pts[math.floor(#pts/2)+1]}
-      end
-      -- сортируем проходы по базовой высоте: нижний у земли
-      table.sort(info, function(a,b)
-        if math.abs(a.z - b.z) > 0.01 then return a.z < b.z end
-        return a.mid < b.mid   -- детерминированный порядок при равных высотах
-      end)
-      local prevZ = info[1].z
-      for pi = 2, #info do
-        local want = prevZ + CLR
-        -- КОМПЕНСАЦИЯ ЗАТУХАНИЯ КОЛОКОЛА.
-        -- Колокол smooth01 просаживается у краёв: подняв пик на 7.7, в
-        -- 5-10 м от него получаем 6.5 вместо 9 (замер: s=632 низ, s=1837
-        -- верх, факт 7.5 при расчётных 9). Поэтому подъём берём с запасом
-        -- 3 * need/10 + 0.5 - эмпирически ровно закрывает просадку при
-        -- RAMP=150 и шаге сэмплов 1 м. Сам подъём применяем К КАЖДОЙ точке
-        -- прохода (пересечение часто на краю, а не в середине).
-        local need = want - info[pi].z
-        if need > 0.05 then
-          local boost = need + need*0.35 + 0.4
-          for _, sv in ipairs(info[pi].pts) do
-            lifts[sv] = math.max(lifts[sv] or 0, boost)
-          end
-          prevZ = info[pi].z + boost
+  local nPasses = 0
+  for _, members in pairs(comp) do
+    if #members > 1 then
+      table.sort(members)
+      -- делим на проходы: разрыв по s больше MIN_GAP
+      local passes = {}
+      local cur = {members[1]}
+      for i = 2, #members do
+        if members[i] - members[i-1] > MIN_GAP then
+          passes[#passes+1] = cur
+          cur = {members[i]}
         else
-          prevZ = info[pi].z
+          cur[#cur+1] = members[i]
         end
       end
-      found = found + #passes
+      passes[#passes+1] = cur
+
+      if #passes >= 2 then
+        -- базовая высота каждого прохода (среднее по rawZ)
+        local info = {}
+        for pi = 1, #passes do
+          local pts = passes[pi]
+          local sum = 0
+          for i = 1, #pts do sum = sum + (rawZ[pts[i]] or 0) end
+          info[pi] = {pts = pts, z = sum / #pts, first = pts[1]}
+        end
+        table.sort(info, function(a,b)
+          if math.abs(a.z - b.z) > 0.01 then return a.z < b.z end
+          return a.first < b.first
+        end)
+        -- лестница: нижний у земли, каждый следующий +CLR
+        local prevTop = info[1].z     -- фактическая высота верхней части
+        for pi = 2, #info do
+          local need = (prevTop + CLR) - info[pi].z
+          if need > 0.05 then
+            -- запас на затухание колокола у краёв прохода
+            local boost = need * 1.35 + 0.4
+            local pts = info[pi].pts
+            for i = 1, #pts do
+              local sv = pts[i]
+              local cur2 = lifts[sv]
+              if not cur2 or boost > cur2 then lifts[sv] = boost end
+            end
+            prevTop = info[pi].z + boost
+          else
+            prevTop = info[pi].z
+          end
+        end
+        nPasses = nPasses + #passes
+      end
     end
   end
 
-  -- 2.5) ИТЕРАТИВНАЯ ПРОВЕРКА.
-  -- Один проход даёт просвет 9 только "в идеале": когда поблизости есть
-  -- несколько подъёмов, каждый из них подмешивает свой колокол и в чужих
-  -- точках высота выходит МЕНЬШЕ ожидаемой (s=4068 получил 2.6 вместо 9).
-  -- Поэтому пишем pathZ и перепроверяем ФАКТ, досыпая недостающее в lifts.
-  -- Считаем всегда относительно rawZ, поэтому лишнего не копится.
-  local function liftAtX(sv)
-    local best = 0
+  -- ---------- 3) запись pathZ = rawZ + колокола (быстрый проход) ----------
+  -- Каждый подъём пишет ТОЛЬКО в свой радиус ±RAMP, а не наоборот
+  -- (раньше для каждой точки перебирались все подъёмы: O(n*m) = 500 мс).
+  local function writeAll(pZ)
+    for sv = pathMin, pathMax do
+      if rawZ[sv] ~= nil then pZ[sv] = rawZ[sv] end
+    end
     for s0, amp in pairs(lifts) do
-      local d = math.abs(sv - s0)
-      if d <= RAMP then
-        local dv = amp * smooth01(1 - d/RAMP)
-        if dv > best then best = dv end
+      local lo = math.floor(s0 - RAMP); if lo < pathMin then lo = pathMin end
+      local hi = math.ceil(s0 + RAMP);  if hi > pathMax then hi = pathMax end
+      for sv = lo, hi do
+        local r = rawZ[sv]
+        if r ~= nil then
+          local d = sv - s0; if d < 0 then d = -d end
+          local w = smooth01(1 - d/RAMP)
+          if w > 0 then
+            local add = amp * w
+            if pZ[sv] - r < add then pZ[sv] = r + add end
+          end
+        end
       end
     end
-    return best
   end
-  for _pass = 1, 8 do
-    -- пишем текущий вариант
+
+  writeAll(pathZ)
+
+  -- ---------- 4) докрутка по ФАКТИЧЕСКИМ просветам ----------
+  -- Колокол просаживается у краёв, поэтому после записи перемеряем реальные
+  -- просветы и добиваем недостающее. Итераций мало (обычно 1-2): правки
+  -- локальные, сходится быстро.
+  -- Докрутка идёт по ПРОБЛЕМНЫМ точкам, а не по всему диапазону.
+  -- Раньше было: 4 прохода × 9000 точек × 9 ячеек, и после каждого прохода
+  -- writeAll переписывал все 2000+ подъёмов по их радиусам. Это и было
+  -- 222-400 мс на пересчёт. Теперь: собираем список пар с недостачей за один
+  -- проход, правим только их, и повторяем лишь по тем местам, где правили.
+  for _pass = 1, 4 do
+    local fixes = {}    -- sv -> максимальная требуемая величина подъёма
+    local anyBad = false
     for sv = pathMin, pathMax do
-      if rawZ[sv] ~= nil then pathZ[sv] = rawZ[sv] + liftAtX(sv) end
-    end
-    -- ищем фактические недостачи
-    local fixCnt = 0
-    for sv = pathMin, pathMax do
-      if pathX[sv] then
-        local cx = math.floor(pathX[sv]/cell)
+      local x = pathX[sv]
+      if x then
+        local cx = math.floor(x/cell)
         local cy = math.floor(pathY[sv]/cell)
         for ox = -1, 1 do
           for oy = -1, 1 do
-            local lst = grid[(cx+ox)..","..(cy+oy)]
-            if lst then
-              for _, s2 in ipairs(lst) do
-                if math.abs(s2 - sv) > MIN_GAP then
-                  local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
+            local g = grid[(cx+ox)..","..(cy+oy)]
+            if g then
+              for i = 1, #g do
+                local s2 = g[i]
+                if s2 > sv and (s2 - sv) > MIN_GAP then
+                  local dx, dy = x - pathX[s2], pathY[sv] - pathY[s2]
                   if dx*dx + dy*dy < CROSS_R*CROSS_R then
                     local d = pathZ[sv] - pathZ[s2]
-                    if math.abs(d) < CLR - 0.05 then
-                      local hiS = (d >= 0) and sv or s2
-                      local lack = (CLR - math.abs(d)) + 0.10
-                      lifts[hiS] = (lifts[hiS] or 0) + lack
-                      fixCnt = fixCnt + 1
+                    if d < 0 then d = -d end
+                    if d < CLR - 0.05 then
+                      anyBad = true
+                      local hiS = (pathZ[sv] >= pathZ[s2]) and sv or s2
+                      local lack = (CLR - d) + 0.15
+                      local need = (pathZ[hiS] - (rawZ[hiS] or 0)) + lack
+                      local cur = lifts[hiS] or 0
+                      if need > cur then
+                        if not fixes[hiS] or need > fixes[hiS] then fixes[hiS] = need end
+                      end
                     end
                   end
                 end
@@ -1199,37 +1146,102 @@ local function applyBridges()
         end
       end
     end
-    if fixCnt == 0 then break end
-  end
-
-  -- 3) применяем колокола и пишем pathZ от rawZ (идемпотентно)
-  local n, chLo, chHi = 0, nil, nil
-  for sv = pathMin, pathMax do
-    if rawZ[sv] ~= nil then
-      local best = 0
-      for s0, amp in pairs(lifts) do
-        local d = math.abs(sv - s0)
-        if d <= RAMP then
-          local dv = amp * smooth01(1 - d/RAMP)
-          if dv > best then best = dv end
+    if not anyBad then break end
+    local cnt = 0
+    for hiS, need in pairs(fixes) do
+      lifts[hiS] = need
+      cnt = cnt + 1
+    end
+    if cnt == 0 then break end
+    -- переписываем ТОЛЬКО радиусы исправленных подъёмов
+    for hiS, need in pairs(fixes) do
+      local lo = math.floor(hiS - RAMP); if lo < pathMin then lo = pathMin end
+      local hi = math.ceil(hiS + RAMP);  if hi > pathMax then hi = pathMax end
+      for sv2 = lo, hi do
+        local r = rawZ[sv2]
+        if r ~= nil then
+          local d = sv2 - hiS; if d < 0 then d = -d end
+          local w = smooth01(1 - d/RAMP)
+          if w > 0 then
+            local add = need * w
+            if (pathZ[sv2] or r) - r < add then pathZ[sv2] = r + add end
+          end
         end
       end
-      local after = rawZ[sv] + best
-      if pathZ[sv] == nil or math.abs(after - pathZ[sv]) > 1e-4 then
-        n = n + 1
-        if chLo == nil or sv < chLo then chLo = sv end
-        if chHi == nil or sv > chHi then chHi = sv end
-      end
-      pathZ[sv] = after
     end
   end
-  bridgesDirtyRange = (chLo and chHi) and {lo = chLo, hi = chHi} or nil
-  log("I","level69","bridges: проходов разведено "..tostring(found)
-      ..", высот изменено "..tostring(n)
+
+  -- ---------- 5) какой диапазон изменился ----------
+  local chLo, chHi, n = nil, nil, 0
+  for sv = pathMin, pathMax do
+    local r = rawZ[sv]
+    if r ~= nil then
+      local z = pathZ[sv]
+      if z and z - r > 1e-3 then
+        n = n + 1
+        if not chLo or sv - RAMP < chLo then chLo = sv - RAMP end
+        if not chHi or sv + RAMP > chHi then chHi = sv + RAMP end
+      end
+    end
+  end
+  if chLo then
+    if chLo < pathMin then chLo = pathMin end
+    if chHi > pathMax then chHi = pathMax end
+  end
+  bridgesDirtyRange = chLo and {lo = chLo, hi = chHi} or nil
+
+  local nLifts = 0
+  for _ in pairs(lifts) do nLifts = nLifts + 1 end
+  log("I","level69","bridges: проходов "..nLifts..", подъёмов "..n
       ..(bridgesDirtyRange and (" (s "..chLo..".."..chHi..")") or ""))
   return n
 end
 
+-- force=true - принудительный пересчёт (rebuild: путь окончательный).
+-- Обычные вызовы (из buildChunk на каждом росте пути) проходят дебаунс:
+-- путь растёт по метру сотни раз, и пересчитывать мосты каждый раз незачем.
+local function applyBridges(force)
+  if not SETTINGS.enableBridges then return 0 end
+  if bridgeBusy then bridgePending = true; return 0 end
+  local nowT = os.clock() or 0
+  if not force and bridgeSkipUntil > 0 and nowT < bridgeSkipUntil then
+    bridgePending = true; return 0
+  end
+  bridgeBusy = true
+  if not force then bridgeSkipUntil = nowT + BRIDGE_MIN_INTERVAL end
+  bridgePending = false
+
+  local ok, res = pcall(applyBridgesInner)
+  bridgeBusy = false
+  if not ok then
+    log("E","level69","applyBridges failed: "..tostring(res))
+    return 0
+  end
+  return res or 0
+end
+
+-- ОТЛОЖЕННЫЙ ПЕРЕСЧЁТ.
+-- Если во время действия дебаунса приходили запросы (bridgePending), после
+-- снятия блокировки надо пересчитать ЕЩЁ РАЗ: путь за это время вырос, и
+-- подъёмы, посчитанные на коротком пути, на длинном уже неверны. Без этого
+-- получалось 150 обращений -> 3 пересчёта -> 5165 неразвязанных пар.
+local function pumpBridges()
+  if not bridgePending or bridgeBusy then return 0 end
+  -- Тоже уважаем дебаунс! Без этого pump превращался в "пересчитай сейчас"
+  -- каждый тик (300 тиков -> 304 пересчёта), и смысл дебаунса терялся.
+  local nowT = os.clock() or 0
+  if nowT < bridgeSkipUntil then return 0 end
+  bridgePending = false
+  bridgeBusy = true
+  bridgeSkipUntil = nowT + BRIDGE_MIN_INTERVAL
+  local ok, res = pcall(applyBridgesInner)
+  bridgeBusy = false
+  if not ok then
+    log("E","level69","pumpBridges failed: "..tostring(res))
+    return 0
+  end
+  return res or 0
+end
 
 -- ============================================================
 -- МЕШИ
@@ -2140,7 +2152,7 @@ end
 -- Здесь находим чанки, пересекающиеся с изменённым диапазоном, сносим и
 -- строим заново по актуальному пути. Коллизия пересоберётся штатно в
 -- streamAndTrim (reloadCollisionNoTrees).
-local function rebuildDirtyChunks(lo, hi)
+rebuildDirtyChunks = function(lo, hi)
   if not (lo and hi) then return 0 end
   local idx = {}
   for i, c in pairs(chunks) do
@@ -2279,7 +2291,7 @@ local function rebuild()
   ensurePathBack(-half)
 
   -- ЭТАП 2: МОСТЫ. Путь готов и окончателен - поднимаем верхние проходы.
-  pcall(applyBridges)
+  pcall(applyBridges, true)
 
   -- ЭТАП 3: ГЕОМЕТРИЯ по уже поднятому пути.
   k = 0
@@ -2301,7 +2313,7 @@ local function rebuild()
   -- этот путь приходит БЕЗ мостов. Первый вызов applyBridges был до этого,
   -- поэтому пары на новых участках оставались плоскими (замер: dz=1.11 м
   -- вместо 9). Здесь путь уже финальный - поднимаем всё, что осталось.
-  pcall(applyBridges)
+  pcall(applyBridges, true)
   reloadCollisionNoTrees()
   collisionDirty = false
 end
@@ -2934,6 +2946,8 @@ local function update(dtReal, dtSim, dtRaw)
     lastBuildTime = now
     local okS, errS = pcall(streamAndTrim)
     if not okS then log("E","level69","streamAndTrim failed: "..tostring(errS)) end
+    -- отложенный пересчёт мостов (см. pumpBridges)
+    pcall(pumpBridges)
   end
   -- ПОВТОРЫ ПРИМЕНЕНИЯ СРЕДЫ: пока время не совпало с желаемым - пробуем снова.
   -- Без этого время суток применялось только когда юзер трогал ползунок.
@@ -3183,7 +3197,9 @@ M.onUpdate = update
 -- а не поиск по upvalue-именам (порядок pairs() недетерминирован - тесты
 -- ловили ensurePath/rebuild вместо applyBridges и давали ложные нули).
 M._test = {
-  applyBridges   = function() return applyBridges() end,
+  applyBridges   = function(force) return applyBridges(force) end,
+  applyBridgesRaw = function() return applyBridgesInner() end,
+  pump = function() return pumpBridges() end,
   ensurePath     = function(upTo) return ensurePath(upTo) end,
   ensurePathBack = function(upTo) return ensurePathBack(upTo) end,
   path           = function() return pathX, pathY, pathZ, rawZ, pathMin, pathMax end,
