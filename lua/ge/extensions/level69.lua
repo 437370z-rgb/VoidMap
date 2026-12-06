@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.9.0"
+local MOD_VERSION = "0.9.1"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -105,7 +105,10 @@ local CFG = {
 
   -- защита
   minTurnRadius = 40.0,    -- минимальный радиус поворота (м), физически проходимый
-  bridgeClearance = 9.0,   -- высота моста над нижней дорогой при пересечении
+  -- 9.0 -> 11.0. Юзер: "чанки идут недостаточно высоко". 9 м - это просвет
+  -- МЕЖДУ ОСЯМИ полотна, но на глаз мост висел низко: у самого полотна
+  -- 9 м, а по краям наклонного участка меньше. 11 м даёт честный воздух.
+  bridgeClearance = 11.0,
   enableBridges = true,    -- проезд над собой (юзер: "дорога должна проходить над собой")
   -- покрытие СТРИМИНГА в метрах (не в чанках): при коротких чанках
   -- число чанков растёт, но дорога всегда есть под колёсами
@@ -1311,6 +1314,16 @@ local PROFILE = {
   -- Оставляем поле в PROFILE, чтобы при желании вернуть одним числом.
   crownRise    = 0.0,
   flatGrassW   = 20.0,
+  -- УЗКИЙ ПРОФИЛЬ ДЛЯ ПОДНЯТЫХ УЧАСТКОВ (мостов).
+  -- Жалоба юзера: "чанки идут не достаточно высоко, от чего своими крыльями
+  -- достают до нижних чанков". Крылья - это полотно меша шириной
+  -- 4.5+2.5+20+25 = 52 м на сторону, с откосом -8 м. На мосту это огромный
+  -- асфальтовый навес, который висит над нижней дорогой и цепляет её меш.
+  -- Решение: где дорога поднята (мост), меш становится УЗКИМ - только
+  -- асфальт + обочина 1.0 м с откосом 1.2 м, без газона и без юбки.
+  bridgeShoulder = 1.0,
+  bridgeDrop     = 1.2,
+  bridgeLiftEps  = 0.35,   -- подъём выше этого = участок считается мостом
 }
 
 -- Правильный winding: в BeamNG лицевая сторона — CW при взгляде СВЕРХУ (nz<0).
@@ -1597,17 +1610,18 @@ end
 --   V идёт ПОПЕРЁК: V=0.01 у асфальта (земля/гравий, чёрная зона маски)
 --                    V=1.0 у травы (белая зона)
 --   U идёт ВДОЛЬ дороги тайлами ~9.7 м (маска повторяется, не растягивается)
-local function meshForShoulder(samples, side, material, sAll)
+local function meshForShoulder(samples, side, material, sAll, lifted)
   local h = PROFILE.asphaltHalf
-  local w = PROFILE.shoulderW
+  local w  = lifted and PROFILE.bridgeShoulder or PROFILE.shoulderW
+  local dr = lifted and PROFILE.bridgeDrop     or PROFILE.shoulderDrop
   -- ВАЖНО: V=0.02 в маске edge_mask — это ВЕРХ картинки = тёмная зона = ЗЕМЛЯ/гравий.
   -- (в маске alpha растёт сверху вниз: y=0 чёрный -> y=1 белый; материал с opacityMap
   -- берёт белое как «показать слой», значит белое = трава, чёрное = земля)
   -- Ставили V=0.01 у асфальта и получали ТРАВУ у асфальта — цвет был перевёрнут.
   local offs = {
-    { off = side*h,           dz = 0.0,                      u = 0.98 },  -- у асфальта: ЗЕМЛЯ/гравий
-    { off = side*(h + w*0.5), dz = -PROFILE.shoulderDrop*0.5, u = 0.50 },
-    { off = side*(h + w),     dz = -PROFILE.shoulderDrop,      u = 0.02 },  -- наружу: ТРАВА
+    { off = side*h,           dz = 0.0,          u = 0.98 },  -- у асфальта: ЗЕМЛЯ/гравий
+    { off = side*(h + w*0.5), dz = -dr*0.5,      u = 0.50 },
+    { off = side*(h + w),     dz = -dr,          u = 0.02 },  -- наружу: ТРАВА
   }
   -- uMode="along": U = s/tile, V = offsets[].u  (та же раскладка, что в PF)
   -- ВЕСА КРЕНА: у кромки асфальта 1 (перепад совпадает с асфальтом - стыка
@@ -1622,7 +1636,9 @@ local function meshForShoulder(samples, side, material, sAll)
 end
 
 -- ПЛОСКАЯ ТРАВА: 20 м, потом "юбка" вниз далеко за лесом
-local function meshForGrass(samples, side, material, sAll)
+local function meshForGrass(samples, side, material, sAll, lifted)
+  -- НА МОСТУ ГАЗОНА НЕТ: он и висел "крыльями" над нижней дорогой.
+  if lifted then return nil end
   local h = PROFILE.asphaltHalf
   local o0 = h + PROFILE.shoulderW
   local offs = {
@@ -1828,7 +1844,12 @@ local function samplePath(s0, s1)
   for k = 0, nseg do
     local st = s0 + ds * k
     local x, y, z, h, gd = pathAt(st)
-    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd }
+    -- НАСКОЛЬКО ТОЧКА ПОДНЯТА НАД БАЗОЙ (мост?).
+    -- Берём rawZ (базовая высота без мостов) по ближайшему целому s.
+    local si = math.floor(st + 0.5)
+    local rz = rawZ[si]
+    local lift = (rz ~= nil and z) and (z - rz) or 0
+    out[#out+1] = { s = st, x = x, y = y, z = z, heading = h, grade = gd, lift = lift }
   end
   -- фантом после конца
   do
@@ -1980,13 +2001,29 @@ local function buildChunk(index, s0, s1)
 
   -- профиль Potato Forest: асфальт 9м + обочины 2.2м + трава 9м с двух сторон
   meshes[#meshes+1] = meshForRoad(samples, "level69_road", samplesAll)
-  meshes[#meshes+1] = meshForShoulder(samples, -1, "level69_edge", samplesAll)
-  meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge", samplesAll)
-  meshes[#meshes+1] = meshForGrass(samples, -1, "level69_terrain", samplesAll)
-  meshes[#meshes+1] = meshForGrass(samples,  1, "level69_terrain", samplesAll)
+  -- ЭТОТ ЧАНК - МОСТ? Смотрим средний подъём по его настоящим рядам.
+  local liftSum, liftN = 0, 0
+  for _, sp in ipairs(samples) do
+    liftSum = liftSum + (sp.lift or 0)
+    liftN = liftN + 1
+  end
+  local avgLift = liftN > 0 and (liftSum / liftN) or 0
+  local lifted = avgLift > (PROFILE.bridgeLiftEps or 0.35)
+
+  meshes[#meshes+1] = meshForShoulder(samples, -1, "level69_edge", samplesAll, lifted)
+  meshes[#meshes+1] = meshForShoulder(samples,  1, "level69_edge", samplesAll, lifted)
+  local gL = meshForGrass(samples, -1, "level69_terrain", samplesAll, lifted)
+  local gR = meshForGrass(samples,  1, "level69_terrain", samplesAll, lifted)
+  if gL then meshes[#meshes+1] = gL end
+  if gR then meshes[#meshes+1] = gR end
 
   obj:createMesh({ meshes })
-  chunks[index] = { object = obj, s0 = s0, s1 = s1 }
+  -- запоминаем высоты, ПО КОТОРЫМ построен чанк (см. rebuildDirtyChunks)
+  local builtZ = {}
+  for sv = math.floor(s0), math.ceil(s1) do
+    if pathZ[sv] ~= nil then builtZ[sv] = pathZ[sv] end
+  end
+  chunks[index] = { object = obj, s0 = s0, s1 = s1, builtZ = builtZ }
 
   -- ВИЗУАЛ БЕЗ КОЛЛИЗИИ: деревья и стена — отдельный объект.
   -- Причина: двусторонние плоскости в одном коллизионном меше с дорогой
@@ -1995,13 +2032,18 @@ local function buildChunk(index, s0, s1)
   -- Юзер: "стена по краю карты ДОЛЖНА быть с коллизией, иначе игрок выпадет
   -- из мира". Поэтому стена НЕ попадает в collisionFree и остаётся твёрдой:
   -- деревья проезжаются насквозь, а невидимая стена за ними держит.
+  -- НА МОСТУ ЛЕСА НЕТ.
+  -- Стена леса ставится на off = asphaltHalf + shoulderW + flatGrassW - 2
+  -- = 25 м от оси и высотой 20 м от ПОДНЯТОГО полотна. На мосту это
+  -- занавес, висящий над нижней дорогой - крыло, о котором писал юзер.
+  -- Там, где дорога поднята, не ставим ни стену, ни деревья.
   local wallmeshes = {}
-  if SETTINGS.treeWall ~= false then
+  if SETTINGS.treeWall ~= false and not lifted then
     wallmeshes[#wallmeshes+1] = meshForTreeWall(samples, -1)
     wallmeshes[#wallmeshes+1] = meshForTreeWall(samples,  1)
   end
   local vismeshes = {}
-  if SETTINGS.treeDensity > 0 then
+  if SETTINGS.treeDensity > 0 and not lifted then
     vismeshes[#vismeshes+1] = meshForTrees(samples, -1, SETTINGS.treeDensity, index)
     vismeshes[#vismeshes+1] = meshForTrees(samples,  1, SETTINGS.treeDensity, index)
   end
@@ -2152,11 +2194,33 @@ end
 -- Здесь находим чанки, пересекающиеся с изменённым диапазоном, сносим и
 -- строим заново по актуальному пути. Коллизия пересоберётся штатно в
 -- streamAndTrim (reloadCollisionNoTrees).
+-- ПЕРЕСОБРАТЬ ТОЛЬКО ТЕ ЧАНКИ, ГДЕ ВЫСОТЫ РЕАЛЬНО ИЗМЕНИЛИСЬ.
+-- В логе игрока пересборка шла каждые 2 секунды по 5 чанков подряд: мосты
+-- пересчитывались, диапазон "грязных" s покрывал те же чанки, они сносились
+-- и строились заново - хотя высота в них не поменялась ни на сантиметр.
+-- Теперь у каждого чанка запоминается профиль высот, и пересборка идёт
+-- только если профиль реально другой (порог 0.02 м).
 rebuildDirtyChunks = function(lo, hi)
   if not (lo and hi) then return 0 end
   local idx = {}
   for i, c in pairs(chunks) do
-    if c.s1 >= lo - 40 and c.s0 <= hi + 40 then idx[#idx+1] = i end
+    if c.s1 >= lo and c.s0 <= hi then
+      -- сравним текущие высоты пути с теми, по которым чанк построен
+      local changed = false
+      if not c.builtZ then
+        changed = true
+      else
+        local step = math.max(1, math.floor((c.s1 - c.s0) / 40))
+        for sv = math.floor(c.s0), math.ceil(c.s1), step do
+          local z = pathZ[sv]
+          local bz = c.builtZ[sv]
+          if z ~= nil and (bz == nil or math.abs(z - bz) > 0.02) then
+            changed = true; break
+          end
+        end
+      end
+      if changed then idx[#idx+1] = i end
+    end
   end
   if #idx == 0 then return 0 end
   for _, i in ipairs(idx) do deleteChunk(i) end
