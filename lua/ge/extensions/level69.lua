@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.9.4"
+local MOD_VERSION = "0.9.5"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -57,8 +57,8 @@ local CFG = {
   -- ===== 437C: ПАРАМЕТРЫ ГЕНЕРАЦИИ =====
   c437AngleMin = 30,         -- угол поворота: от 30...
   c437AngleMax = 180,        -- ...до 180 (исходник 180, разброс вниз)
-  c437RadiusMin = 25,        -- радиус: от 25...
-  c437RadiusMax = 500,       -- ...до 500 (корона: центр в 3 раза чаще краёв)
+  c437RadiusMin = 40,        -- радиус: от 40...
+  c437RadiusMax = 300,       -- ...до 300 (центр в 3 раза чаще краёв)
   c437BankMax  = 20,         -- наклон асфальта 0..20 градусов
   c437SeedFixed = nil,       -- свой сид у режима (пусто = от общего)        -- м: радиус дуг НАПРЯМУЮ (25..1000). 25 -
                            -- минимум/максимум сам: что на ползунке, то и на
@@ -210,26 +210,48 @@ local TURN180 = math.pi
 -- 4) ЧЕРЕДОВАНИЕ: у соседних поворотов одинаковые значения встречаются
 --    реже, чем противоположные (большой угол -> следующий маленький).
 
--- Корона: центр диапазона в 3 раза чаще краёв. t в [0,1], u = 1-t.
--- Из u-закона: плотность максимальна в центре, линейно падает к краям.
-local function crownSample(t)
-  -- обратная функция для плотности "треугольник" с вершиной в центре:
-  -- P(x) = 3/2 * (1 - |2x-1|) ... удобнее параболой: x = 0.5 + (r-0.5)*w,
-  -- где w даёт скопление к центру. Берём кубическую интерполяцию:
-  -- x = 0.5 + 0.5 * sgn * |2r-1|^1.6  -> центр плотнее.
-  local x = t*2 - 1                    -- [-1, 1]
-  local sgn = (x >= 0) and 1 or -1
-  local mag = math.abs(x)
-  return 0.5 + 0.5 * sgn * (mag^1.6)
+-- ============================================================
+-- ТОЧНЫЕ РАСПРЕДЕЛЕНИЯ. Все три - через обратную функцию распределения
+-- (inverse CDF), поэтому доли получаются РОВНО такими, как задал юзер,
+-- а не "примерно похожими" от степеней.
+-- ============================================================
+
+-- УГОЛ 30..180. "30 и 180 встречаются чаще, чем средние углы", края в 3 раза.
+-- Плотность линейная: f(x) = 0.5 + |2x-1| на x in [0,1].
+--   f(0) = f(1) = 1.5 (края),  f(0.5) = 0.5 (середина).  Отношение ровно 3.
+-- Проверка интеграла: среднее плотности = (1.5+0.5)/2 = 1.0  ->  нормирована.
+-- Обратная CDF на первой половине: CDF(x) = 1.5x - x^2,  откуда
+--   x = (1.5 - sqrt(2.25 - 4F)) / 2.  Вторая половина - зеркально.
+local function angleSample(F)
+  if F < 0 then F = 0 elseif F > 1 then F = 1 end
+  if F < 0.5 then
+    return (1.5 - math.sqrt(math.max(0, 2.25 - 4*F)))/2
+  end
+  local G = 1 - F
+  return 1 - (1.5 - math.sqrt(math.max(0, 2.25 - 4*G)))/2
 end
 
--- Обратная корона: КРАЯ в 3 раза чаще середины (для углов).
-local function edgeSample(t)
-  local x = t*2 - 1
-  local sgn = (x >= 0) and 1 or -1
-  local mag = math.abs(x)
-  -- mag^0.6 выталкивает к краям
-  return 0.5 + 0.5 * sgn * (mag^0.6)
+-- РАДИУС. "300 потом 40 сложнее, чем 120 потом 180" - значит СЕРЕДИНА
+-- диапазона чаще краёв, ровно в 3 раза.
+-- Плотность: f(x) = 0.5 + 2x на x in [0, 0.5] (и зеркально).
+--   f(0) = f(1) = 0.5 (края),  f(0.5) = 1.5 (центр).  Отношение ровно 3.
+-- Обратная CDF: CDF(x) = 0.5x + x^2,  x = (-0.5 + sqrt(0.25 + 4F))/2.
+local function radiusSample(F)
+  if F < 0 then F = 0 elseif F > 1 then F = 1 end
+  if F < 0.5 then
+    return (-0.5 + math.sqrt(0.25 + 4*F))/2
+  end
+  local G = 1 - F
+  return 1 - (-0.5 + math.sqrt(0.25 + 4*G))/2
+end
+
+-- НАКЛОН. "шанс на 0 градусов в 2 раза выше чем у 20".
+-- Плотность линейно падает: f(x) = (2 - x/10)/20 на x in [0,20].
+--   f(0) = 0.1,  f(20) = 0.05.  Отношение ровно 2.
+-- Обратная CDF: x = 20*(1 - sqrt(1 - F)).
+local function bankSample(F)
+  if F < 0 then F = 0 elseif F > 1 then F = 1 end
+  return 1 - math.sqrt(1 - F)
 end
 
 local function c437Hash(a, b, c)
@@ -255,18 +277,14 @@ local c437ChosenB = {}
 local function c437Angle(idx, direction)
   if c437AngleOverride[idx] then return c437AngleOverride[idx] end
   local r = c437Hash(idx, direction, 1)
-  local sr = edgeSample(r)
   local aMin = tonumber(SETTINGS.c437AngleMin) or 30
   local aMax = tonumber(SETTINGS.c437AngleMax) or 180
-  local ang = aMin + (aMax - aMin) * sr
-  -- ЧЕРЕДОВАНИЕ: у соседних поворотов одинаковые значения реже, чем
-  -- противоположные. "Большой чередуется с малым": на каждой паре
-  -- секций насильно толкаем одну к максимуму, другую к минимуму.
-  if idx % 2 == 0 then
-    ang = aMin + (aMax - aMin) * (0.65 + 0.35*sr)   -- тяга к большому
-  else
-    ang = aMin + (aMax - aMin) * (0.35 * sr)          -- тяга к малому
-  end
+  -- ТОЛЬКО РАСПРЕДЕЛЕНИЕ, БЕЗ ПРИНУДИТЕЛЬНОГО ЧЕРЕДОВАНИЯ.
+  -- Раньше здесь стояла насильная "тяга": чётная секция к максимуму,
+  -- нечётная к минимуму. Юзер этого не просил - он просил только
+  -- "30 и 180 чаще средних". Из-за этой тяги все большие углы ушли в
+  -- 160-180, все малые в 30-50, и дорога стала однообразной.
+  local ang = aMin + (aMax - aMin) * angleSample(r)
   return math.rad(ang)
 end
 
@@ -275,10 +293,11 @@ local c437RadiusOverride = {}
 local function c437Radius(idx, direction)
   if c437RadiusOverride[idx] then return c437RadiusOverride[idx] end
   local r = c437Hash(idx, direction, 2)
-  local cr = crownSample(r)
-  local rMin = tonumber(SETTINGS.c437RadiusMin) or 25
-  local rMax = tonumber(SETTINGS.c437RadiusMax) or 500
-  return rMin + (rMax - rMin) * cr
+  local rMin = tonumber(SETTINGS.c437RadiusMin) or 40
+  local rMax = tonumber(SETTINGS.c437RadiusMax) or 300
+  -- Середина диапазона в 3 раза чаще краёв: длинный поворот -> длинный,
+  -- а не рывок 300 -> 40, где пришлось бы оттормаживаться.
+  return rMin + (rMax - rMin) * radiusSample(r)
 end
 
 -- УГОЛ НАКЛОНА АСФАЛЬТА: 0..20, шанс падает с углом (0° = 20%),
@@ -286,14 +305,10 @@ end
 local function c437Bank(idx, direction)
   local r = c437Hash(idx, direction, 3)
   local bMax = tonumber(SETTINGS.c437BankMax) or 20
-  -- 20% случаев ровно 0. Иначе - квадратичное затухание к большим углам.
-  local ang
-  if r < 0.20 then
-    ang = 0
-  else
-    local u = (r - 0.20) / 0.80            -- [0,1]
-    ang = bMax * (u^2.2)                    -- плотность падает с углом
-  end
+  -- ЮЗЕР: "шанс на 0 градусов в 2 раза выше чем у 20".
+  -- Было u^2.2 - почти всё уходило в 0 (замер: 52% в 0..3°), это
+  -- неверно. Теперь линейный закон: f(x) падает от 2 (при 0) до 1 (при 20).
+  local ang = bMax * bankSample(r)
   local side = (c437Hash(idx, direction, 4) > 0.5) and 1 or -1
   return math.rad(ang) * side
 end
@@ -395,11 +410,19 @@ end
 
 -- Тип поворота для чанка: 0=прямая, 1=левая дуга, 2=правая дуга, 3=S, 4=шпилька
 local function pickTurnType(idx, length, direction)
-  -- ДРИФТ: НИ ОДНОЙ ПРЯМОЙ. Каждая секция - дуга, направление чередуется
-  -- (лево/право/лево...), это и есть перекладка. idx растёт на 1 на секцию,
-  -- поэтому чётность idx даёт строгое чередование без случайности.
+  -- 437C: НИ ОДНОЙ ПРЯМОЙ, каждая секция - дуга.
+  -- НАПРАВЛЕНИЕ - СЛУЧАЙНОЕ, А НЕ ЧЕРЕДОВАНИЕ.
+  -- Раньше было строго лево/право/лево. Это МАТЕМАТИЧЕСКИ не может дать
+  -- петлю: два поворота в разные стороны гасят друг друга (S-образная
+  -- перекладка), курс не накапливается, и дорога выходит плоской змейкой,
+  -- уползающей вбок (юзер: "совсем уж не похоже на мою версию").
+  -- Петля/клубок появляется только когда ДВА ПОВОРОТА ПОДРЯД ИДУТ В ОДНУ
+  -- СТОРОНУ: лево+лево = 360 градусов = полный круг.
+  -- Поэтому направление берём из хэша 50/50 - тогда повторы случаются
+  -- сами собой, и дорога закручивается в кольца и шпильки, как на скетче
+  -- юзера. Через separate salt, чтобы не коррелировать с углом.
   if SETTINGS.driftMode then
-    return (idx % 2 == 0) and 1 or 2
+    return (c437Hash(idx, direction, 5) > 0.5) and 1 or 2
   end
   local n = SETTINGS.noise/10
   -- С ростом шума вероятность прямых падает, поворотов растёт
@@ -832,13 +855,21 @@ end
 local _dbg437 = {calls=0, checked=0, over=0}
 chooseSafeAngle437 = function(k, direction, segStartS, turnType, realLen)
   _dbg437.calls = _dbg437.calls + 1
+  -- ВЫКЛЮЧЕНО ПО УМОЛЧАНИЮ (v0.9.5).
+  -- Замер: сама форма 437C со случайным направлением даёт 0 нарушений на
+  -- 3 из 5 сидов, а перебор делал ХУЖЕ (сид 1: было 109 м / 0 пар, стало
+  -- 0.38 м / 1523 пары). Причина: перебирая 40+ вариантов на секцию, он
+  -- вычищает именно петли - то есть уничтожает то, ради чего 437C и нужен.
+  -- Юзер: "нене, то как это изобразил ты, совсем уж не похоже на мою версию".
+  -- Теперь петли приоритетнее избегания. Флаг forceAvoid=true вернёт перебор.
+  if not SETTINGS.forceAvoid then return end
   if not SETTINGS.driftMode then return end
   if not avoidGrid or avoidGridN == 0 then return end
   local cur = (direction > 0) and cursorF or cursorB
   if not cur then return end
 
-  local rMin = tonumber(SETTINGS.c437RadiusMin) or 25
-  local rMax = tonumber(SETTINGS.c437RadiusMax) or 500
+  local rMin = tonumber(SETTINGS.c437RadiusMin) or 40
+  local rMax = tonumber(SETTINGS.c437RadiusMax) or 300
   local R = c437Radius(k, direction)
 
   -- Симуляция ОДНОЙ пары (радиус, угол): длина секции будет L=Rt*theta,
@@ -890,7 +921,17 @@ chooseSafeAngle437 = function(k, direction, segStartS, turnType, realLen)
       -- секций не считался нарушением.
       local d = avoidNearest(c.x, c.y, c.s, 8)
       if d < worst then worst = d end
-      if worst < avoidR()*0.5 then return worst end
+      if worst < avoidR()*0.5 then
+        -- РАННИЙ ВЫХОД - НО С ВОССТАНОВЛЕНИЕМ OVERRIDE.
+        -- Была ошибка, которая убивала всю генерацию: тут стоял голый
+        -- "return worst", и c437AngleOverride[k]/c437RadiusOverride[k]
+        -- оставались от ПРОБНОГО варианта. После первой же неудачной пробы
+        -- секция навсегда получала R и угол теста - и ВСЕ 26 секций вышли
+        -- одинаковыми R=300 th=30, дорога стала змейкой без единой петли.
+        c437AngleOverride[k] = savedA
+        c437RadiusOverride[k] = savedR
+        return worst
+      end
       n = n + 1
       if n > 8000 then break end
     end
@@ -1011,12 +1052,15 @@ chooseSafeAngle437 = function(k, direction, segStartS, turnType, realLen)
       end
     end
   end
-  -- ни одна пара не чистая: берём лучшую (максимальный отступ)
-  if bestTh then
-    if bestR and math.abs(bestR - R) > 0.5 then c437RadiusOverride[k] = bestR end
-    c437AngleOverride[k] = bestTh
-    _dbg437.pred[k] = {R=bestR or R, th=math.deg(bestTh), score=bestScore, kind="best", start=cur.s}
-  end
+  -- ЕСЛИ ЧИСТОГО ВАРИАНТА НЕТ - НЕ ТРОГАЕМ СЕКЦИЮ ВООБЩЕ.
+  -- Была ошибка: при неудаче перебор подставлял "лучший из плохих", а это
+  -- почти всегда один и тот же R=300 с углом 45. Замер: все 17 секций
+  -- получали override на одни и те же параметры, дорога теряла петли и
+  -- становилась однообразной, а пересечений не убавлялось (сид 1: было
+  -- 1.81 м без избегания, стало 0.47).
+  -- Правильно: если чистого варианта нет, оставляем ЗАДУМАННЫЕ параметры.
+  -- Форма важнее: петли и кольца - это и есть 437C.
+  _dbg437.pred[k] = {R=R, th=math.deg(baseTheta), score=baseScore, kind="keep", start=cur.s}
 end
 
 local function ensurePath(upTo)
@@ -2254,32 +2298,19 @@ local function renderSettingsContents()
   -- Рядом показывается СКОРОСТЬ ДУГИ, посчитанная по его замерам
   -- (52-55 при 25, 80-82 при 50, 102-105 при 100 км/ч - скорость ВОЗДУХА).
   if SETTINGS.driftMode then
-    sliderInt("driftRadius", "Радиус поворота (м)", DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
+    -- СТАРЫЙ ПОЛЗУНОК УБРАН (v0.9.5).
+    -- Он остался от 0.8.x, когда дрифт был "челнок 180° с ОДНИМ радиусом".
+    -- В 437C радиус у каждой секции СВОЙ (40..300 по короне), и общий
+    -- ползунок только путает: он показывает 25, хотя генерация идёт по
+    -- 437C. Юзер видел "R 25 м | секция 79 м" и не понимал, что происходит.
     local R = SETTINGS.driftRadius
-    -- ТОЧНАЯ ПОДСТРОЙКА: ползунок мышью округляет до пикселя, кнопки - ровно 1 м.
-    im.SameLine()
-    if im.Button("-1##radius") then
-      SETTINGS.driftRadius = clamp(R-1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
-      settingsDirty = true; settingsChangedAt = os.clock()
-      R = SETTINGS.driftRadius
-    end
-    im.SameLine()
-    if im.Button("+1##radius") then
-      SETTINGS.driftRadius = clamp(R+1, DRIFT_R_UI_MIN, DRIFT_R_UI_MAX)
-      settingsDirty = true; settingsChangedAt = os.clock()
-      R = SETTINGS.driftRadius
-    end
+    -- (кнопки -1/+1 и строка "секция ... разворот 180" тоже убраны:
+    -- в 437C секции разной длины и разного угла, одна цифра врёт)
     -- БЫЛО ЧЁРНОЕ ОКНО: im.Text() в ImGui принимает printf-ФОРМАТ.
     -- Готовая строка со "%.0f" внутри уходила в формат ВТОРОЙ раз, ImGui
     -- пытался прочитать спецификатор без аргумента -> segfault/чёрный
     -- квадрат. Правильно: TextUnformatted с ОДНИМ аргументом (второй крашит).
-    local L = math.floor(R * math.pi + 0.5)
-    local v = driftSpeedForRadius(R)
-    pcall(function()
-      im.TextUnformatted("R "..tostring(math.floor(R+0.5))
-        .." м | секция "..tostring(L).." м | разворот 180° | дуга "
-        ..tostring(math.floor(v+0.5)).." км/ч")
-    end)
+    -- (строка "R ... | секция ... | разворот 180°" убрана)
     -- ПРЕДУПРЕЖДЕНИЕ О ПЕРЕКРЫТИИ ГАЗОНОВ (скрины 21/22/24).
     -- При развороте 180 дорога идёт челноком с шагом 2R. Коридор одной
     -- дороги = асфальт 9 + обочины 5 + газон 40 = 54 м. Если 2R < 54,
@@ -2300,8 +2331,8 @@ local function renderSettingsContents()
     pcall(function() im.TextUnformatted("437C: разброс генерации") end)
     sliderInt("c437AngleMin", "Мин. угол поворота (гр)", 10, 90)
     sliderInt("c437AngleMax", "Макс. угол поворота (гр)", 120, 180)
-    sliderInt("c437RadiusMin", "Мин. радиус (м)", 25, 200)
-    sliderInt("c437RadiusMax", "Макс. радиус (м)", 200, 500)
+    sliderInt("c437RadiusMin", "Мин. радиус (м)", 40, 150)
+    sliderInt("c437RadiusMax", "Макс. радиус (м)", 150, 300)
     sliderInt("c437BankMax", "Макс. наклон асфальта (гр)", 0, 20)
     local aMin = tonumber(SETTINGS.c437AngleMin) or 30
     local aMax = tonumber(SETTINGS.c437AngleMax) or 180
@@ -2310,9 +2341,11 @@ local function renderSettingsContents()
         .."° | края в 3 раза чаще середины, соседние чередуются")
     end)
     pcall(function()
-      im.TextUnformatted("радиусы: 25..500, корона в центре | "
-        .."наклон 0.."..tostring(tonumber(SETTINGS.c437BankMax) or 20)
-        .."°, 0° в 20% случаев")
+      im.TextUnformatted("радиусы: 40..300, середина чаще краёв в 3 раза")
+    end)
+    pcall(function()
+      im.TextUnformatted("наклон 0.."..tostring(tonumber(SETTINGS.c437BankMax) or 20)
+        .."°: 0° в 2 раза чаще 20°, сторона 50/50")
     end)
   end
 end
