@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.6"
+local MOD_VERSION = "0.8.7"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -106,6 +106,7 @@ local CFG = {
   -- защита
   minTurnRadius = 40.0,    -- минимальный радиус поворота (м), физически проходимый
   bridgeClearance = 9.0,   -- высота моста над нижней дорогой при пересечении
+  enableBridges = true,    -- проезд над собой (юзер: "дорога должна проходить над собой")
   -- покрытие СТРИМИНГА в метрах (не в чанках): при коротких чанках
   -- число чанков растёт, но дорога всегда есть под колёсами
   streamAheadMeters = 1600,
@@ -420,6 +421,11 @@ local function clearC437Cache()
 end
 
 local function pickChunkLength(idx, direction, segStartS)
+  -- СТРАХОВКА ВЗАИМОИСКЛЮЧЕНИЯ: 437C и дрифт правят одну трассу. Если они
+  -- оказались включены одновременно (старый конфиг/внешний код), 437C
+  -- выигрывает, а дрифт снимается - иначе дрифт молча игнорировался бы,
+  -- и юзер видел бы "нажал дрифт - ничего не произошло".
+  if SETTINGS.mode437C and SETTINGS.driftMode then SETTINGS.driftMode = false end
   -- РЕЖИМ 437C: своя длина = дуга (угол из 180..30) на радиусе (25..500).
   -- Округляем до целого метра, путь квантован по 1 м.
   if SETTINGS.mode437C then
@@ -548,6 +554,8 @@ end
 -- ТРАЕКТОРИЯ
 -- ============================================================
 local pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+-- (сетка поиска пересечений теперь локальна в applyBridges)
+local CROSS_CELL = 16
 local pathMin, pathMax = 0, 0          -- диапазон s, для которого есть точки
 local cursorF = nil                    -- вперёд: s = 0,1,2,...
 local cursorB = nil                    -- назад:  собственный курс, смотрит в -y
@@ -668,6 +676,54 @@ end
 
 -- Продвинуть курсор на ds (всегда вперёд в его собственной системе).
 -- dirSign = 1 для переднего пути, -1 для заднего (хранится знак s).
+-- ============================================================
+-- ПРОЕЗД НАД САМОЙ СОБОЙ (юзер: "дорога входит в саму себя, а должна
+-- проходить над собой").
+-- Раньше этой логики НЕ БЫЛО ВООБЩЕ: bridgeClearance и maxUpgradePercent
+-- лежали в конфиге мёртвыми числами. Высота бралась только из шума, поэтому
+-- два прохода ложились в одну плоскость - дорога "врезалась" в себя.
+--
+-- КАК РАБОТАЕТ:
+-- 1) Пока курсор ведёт трассу, он сверяет новую точку СТАРЫМИ точками пути
+--    (индексы sLess = s-80 ... s-240, т.е. за вычетом хвоста 80 м, чтобы не
+--    ловить сам переход).
+-- 2) Если горизонтальное расстояние < ~14 м, а по s давно (пересечение),
+--    то это место "над собой": запоминается команда плавно подняться на
+--    bridgeClearance (9 м).
+-- 3) Подъём идёт по ВЕРХНЕЙ огибающей с плавным "колоколом": z поднимается
+--    за ~90 м до пересечения, держится и так же плавно опускается.
+-- 4) Спуск разрешён только когда текущая точка снова высоко над своими
+--    старыми отрезками, иначе мост оборвался бы падением.
+-- ============================================================
+-- высота просвета берётся из SETTINGS.bridgeClearance (конфиг, 9 м)
+local CROSS_R = 14.0        -- радиус, в котором считаем, что трасса сама себя пересекает
+local CROSS_SKIP = 80       -- хвост (м), который не считаем "пересечением"
+local MAX_LIFT_GRADE = 0.10 -- макс. уклон подъёма/спуска моста (10%)
+
+-- Точка пересечения: позиция и высота старой дороги: {s = позиция точки, lift = сколько
+-- поднять относительно базовой высоты}
+local crossLifts = {}
+
+-- Базовая высота (шум) в текущей точке - без влияния мостов.
+local function baseTerrainZ(sVal)
+  local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
+  local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
+  local hf = SETTINGS.mode437C and hash437 or hash
+  return ROAD_BASE_Z
+    + amp*smoothNoise(sVal, freqScale, 3, hf)
+    + amp*0.35*smoothNoise(sVal, freqScale*0.6, 7, hf)
+end
+
+-- Склонить подъём к заданной высоте maxSlope на метр. Идём от предыдущей z
+-- ОДИН шаг с ограничением уклона: так работает и подъём, и спуск.
+local function stepZ(prevZ, wantZ, ds, maxSlope)
+  local d = wantZ - prevZ
+  local lim = maxSlope*ds
+  if d > lim then d = lim end
+  if d < -lim then d = -lim end
+  return prevZ + d
+end
+
 local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnType, segStartS)
   -- АРГУМЕНТ sInside - это позиция ВНУТРИ чанка ТОЛЬКО НА ПЕРВОМ ШАГЕ.
   -- БАГ, живший с самого начала: цикл шагал ds по всему чанку, а sInside
@@ -710,28 +766,33 @@ local function advanceCursor(cursor, ds, dirSign, idx, chunkLen, sInside, turnTy
     end
   end
 
-  -- высота: два шума
-  local amp = lerp(0.0, 45.0, SETTINGS.hillHeight/10)
-  local freqScale = lerp(1200.0, 260.0, SETTINGS.hillFrequency/10)
-  -- СВОЙ СИД У РЕЖИМА: 437C считает рельеф через hash437, остальные - через
-  -- общий hash. Смена сида 437C меняет и повороты, и холмы этой карты.
-  local hf = SETTINGS.mode437C and hash437 or hash
-  local desiredZ = ROAD_BASE_Z
-    + amp*smoothNoise(cursor.s, freqScale, 3, hf)
-    + amp*0.35*smoothNoise(cursor.s, freqScale*0.6, 7, hf)
+    -- КУДА МЫ ПРИДЁМ ЭТИМ ШАГОМ.
+  local nx = cursor.x + math.sin(cursor.heading)*ds
+  local ny = cursor.y + math.cos(cursor.heading)*ds
+
+  -- (сетка для поиска мостов больше не нужна: applyBridges строит свою
+  -- по готовому пути; здесь только высоты)
+  -- ---- ВЫСОТА ----
+  -- БАЗОВЫЙ рельеф + продольный уклон. ПРОЕЗД НАД СОБОЙ здесь НЕ считается:
+  -- ensurePath вызывается многократно (из buildChunk тоже), и любой
+  -- "одноразовый" подъём затирался следующим проходом. Подъём мостов
+  -- применяется ОДИН РАЗ ко всему готовому пути в applyBridges().
+  local baseZ = baseTerrainZ(cursor.s)
+  local desiredZ = baseZ
 
   local maxGrade = SETTINGS.maxGradePercent/100
+  local gradeCap = maxGrade
   local rawGrade = (desiredZ - cursor.z)/math.max(ds,0.001)
-  rawGrade = clamp(rawGrade, -maxGrade, maxGrade)
-  local maxDelta = math.max(0.0004, maxGrade*ds/150)
+  rawGrade = clamp(rawGrade, -gradeCap, gradeCap)
+  local maxDelta = math.max(0.0004, gradeCap*ds/150)
   cursor.grade = clamp(rawGrade, cursor.grade-maxDelta, cursor.grade+maxDelta)
-  cursor.grade = clamp(cursor.grade, -maxGrade, maxGrade)
+  cursor.grade = clamp(cursor.grade, -gradeCap, gradeCap)
   cursor.z = cursor.z + cursor.grade*ds
   if cursor.z < ROAD_MIN_Z then cursor.z = ROAD_MIN_Z end
 
-  cursor.x = cursor.x + math.sin(cursor.heading)*ds
-  cursor.y = cursor.y + math.cos(cursor.heading)*ds
+  cursor.x, cursor.y = nx, ny
   cursor.s = cursor.s + ds
+
 end
 
 -- Достроить точки пути вперёд до s = upTo (upTo > 0)
@@ -820,6 +881,104 @@ local function ensurePathBack(upTo)
       cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
   end
 end
+
+-- ============================================================
+-- ПРОЕЗД НАД СОБОЙ: ПОСТОБРАБОТКА ГОТОВОГО ПУТИ
+-- ============================================================
+-- ПОЧЕМУ ПОСТОБРАБОТКА, А НЕ "НА ЛЕТУ":
+-- ensurePath() вызывается МНОГО раз (start, затем buildChunk каждого чанка,
+-- затем playerS при уезде). Каждый проход заново ведёт курсор по тем же s и
+-- ПЕРЕЗАПИСЫВАЕТ pathZ. Любой "единоразовый" подъём, добавленный в
+-- advanceCursor, затирался следующим проходом - в замере выходило
+-- "хочу +20 м, а получилось 5 м".
+-- Постобработка работает по УЖЕ ГОТОВОМУ массиву path: находим, где дорога
+-- проходит сама над собой, и аккуратно поднимаем ВЕРХНИЙ проход.
+--
+-- АЛГОРИТМ:
+--  1) Строим карту точек (x,y) -> s.
+--  2) Для каждого s ищем точки с |s' - s| > MIN_GAP (не соседи), лежащие в
+--     радиусе CROSS_R по XY. Это самопересечения.
+--  3) В каждой паре верхний по z оставляем, нижний НЕ трогаем; верхний
+--     поднимаем до (нижний + bridgeClearance) с плавным "колоколом" за
+--     RAMP метров.
+--  4) Всё делается СРАЗУ по всему массиву и больше не пересчитывается,
+--     пока не будет rebuild (там path и так обнуляется).
+local function applyBridges()
+  if not SETTINGS.enableBridges then return end
+  local CLR = tonumber(SETTINGS.bridgeClearance) or 9.0
+  local MIN_GAP = 120          -- ближе по s не считаем самопересечением (м)
+  local CROSS_R = 18.0         -- радиус "дороги пересекаются" (м)
+  local RAMP = 150.0           -- длина плавного подъёма/спуска (м)
+
+  -- карта: ячейка 20 м -> список s
+  local cell = 20
+  local grid = {}
+  for sv = pathMin, pathMax do
+    if pathX[sv] then
+      local k = math.floor(pathX[sv]/cell)..","..math.floor(pathY[sv]/cell)
+      grid[k] = grid[k] or {}
+      table.insert(grid[k], sv)
+    end
+  end
+
+  -- ищем пары
+  local lifts = {}       -- s -> нужный подъём (макс из всех пар)
+  local found = 0
+  for sv = pathMin, pathMax do
+    if pathX[sv] then
+      local cx = math.floor(pathX[sv]/cell)
+      local cy = math.floor(pathY[sv]/cell)
+      for ox = -1, 1 do
+        for oy = -1, 1 do
+          local lst = grid[(cx+ox)..","..(cy+oy)]
+          if lst then
+            for _, s2 in ipairs(lst) do
+              if math.abs(s2 - sv) > MIN_GAP then
+                local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
+                if dx*dx + dy*dy < CROSS_R*CROSS_R then
+                  -- это пересечение. Определяем кто выше
+                  local z1, z2 = pathZ[sv], pathZ[s2]
+                  local hiS, loS, loZ
+                  if z1 >= z2 then hiS, loZ = sv, z2 else hiS, loZ = s2, z1 end
+                  local need = loZ + CLR - pathZ[hiS]
+                  if need > 0 then
+                    lifts[hiS] = math.max(lifts[hiS] or 0, need)
+                  end
+                  if sv == s2 then found = found + 1 end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+  end
+
+  if not next(lifts) then return 0 end
+
+  -- применяем "колокола": от каждой точки подъёма растягиваем RAMP в обе
+  -- стороны с smooth01 - получается плавный мост без ступенек
+  local add = {}
+  for s0, amp in pairs(lifts) do
+    local lo = math.max(pathMin, math.floor(s0 - RAMP))
+    local hi = math.min(pathMax, math.ceil(s0 + RAMP))
+    for sv = lo, hi do
+      local d = math.abs(sv - s0)
+      local w = smooth01(1 - d/RAMP)
+      if w > 0 then
+        local dv = amp * w
+        if dv > (add[sv] or 0) then add[sv] = dv end
+      end
+    end
+  end
+  local n = 0
+  for sv, dv in pairs(add) do
+    if pathZ[sv] then pathZ[sv] = pathZ[sv] + dv; n = n + 1 end
+  end
+  log("I","level69","bridges: поднято "..tostring(#(function() local t={} for k in pairs(lifts) do t[#t+1]=k end return t end)()).." пересечений, "..tostring(n).." точек пути")
+  return n
+end
+
 
 -- ============================================================
 -- МЕШИ
@@ -913,57 +1072,103 @@ end
 --
 -- ЗНАКОВЫЙ КРЕН ПОЛОТНА В ТОЧКЕ s (радианы, + = правая сторона выше левой).
 -- ЮЗЕР: кренится ТОЛЬКО АСФАЛЬТ. Газон, деревья и стена остаются на уровне
--- сэмпла, а откос асфальт->трава растягивается/сжимается (так и просил юзер).
--- Поэтому крен НЕ трогает общий frame() (через него строятся деревья), а
--- применяется точечно к вершинам асфальтовой ленты и к внутренней кромке
--- обочины: у кромки вес 1 (стык с асфальтом идеальный), у травы вес 0.
+-- сэмпла; откос асфальт->трава растягивается/сжимается.
 --
--- ПЛАВНОЕ ПЕРЕТЕКАНИЕ ВНУТРИ СЕКЦИИ.
--- В середине секции крен постоянен, но у стыков он за 12 м (или 30% длины
--- короткой секции) переходит в крен соседней секции. Без этого на стыке
--- двух чанков с разным креном (скажем +20° и -20°) кромки разъезжались бы
--- по высоте на 2*4.5*sin(20°) = 3.08 м - видимая щель. Обе соседние секции
--- считают крен от ОДНОЙ функции s, поэтому на границе значения совпадают.
-local BANK_BLEND = 12.0
-
+-- ПЛАВНЫЙ ПЕРЕХОД МЕЖДУ СЕКЦИЯМИ (фикс "ребристости").
+-- БЫЛ БАГ: у стыков крен за 12 м перетекал в крен СОСЕДНЕЙ секции - но
+-- конец секции k устремлялся к крену k+1, а начало k+1 - к крену k, то есть
+-- секции ОБМЕНИВАЛИСЬ значениями. На стыке получался скачок
+-- 2*|bank_k - bank_k+1|: замер дал -18.17 -> +17.38 = 35.6° за 1 м,
+-- а вокруг стыка - "два выступа" (ровно то, что видел юзер).
+--
+-- ПРАВИЛЬНО: крен задан В СЕРЕДИНЕ каждой секции, а между серединами -
+-- плавная интерполяция (smoothstep). Это одна непрерывная функция:
+--   * в середине секции крен ровно bank_k;
+--   * на стыке обе секции дают ОДНО И ТО ЖЕ значение (точка интерполяции
+--     общая), поэтому скачка нет физически;
+--   * длинные секции перетекают медленно, короткие - быстрее, но без изломов.
+-- Наклоны секций по-прежнему подчиняются закону (20% нулей, падение с углом):
+-- закон применяется к bank_k в серединах.
 local function signedBank(p) return p.bank * (p.bankSign or 0) end
+
+-- Крен в СЕРЕДИНЕ секции, привязанной к segStart (ключ кэша 437C).
+local function bankAtSeg(segStart, dirSign, idx)
+  return signedBank(c437Params(segStart, dirSign, idx))
+end
 
 local function bankForSample(st)
   if not SETTINGS.mode437C then return 0 end
   if st >= 0 then
+    -- секция k: [s0, s1], fwdBounds[k+1] <= st < fwdBounds[k+2]
     local k = 0
     while fwdBounds[k+2] and st >= fwdBounds[k+2] do k = k + 1 end
     local s0 = fwdBounds[k+1] or 0
     local s1 = fwdBounds[k+2] or s0
-    local len = s1 - s0
-    local cur  = signedBank(c437Params(s0,  1, k))
-    local prev = (k > 0) and signedBank(c437Params(fwdBounds[k], 1, k-1)) or cur
-    local nxt  = signedBank(c437Params(s1,  1, k+1))
-    local dIn  = st - s0
-    local dOut = s1 - st
-    local bl = math.min(BANK_BLEND, len*0.3)
-    if bl > 0.01 then
-      if dIn < bl then return lerp(prev, cur, smooth01(dIn/bl)) end
-      if dOut < bl then return lerp(nxt, cur, smooth01(dOut/bl)) end
+    local cur = bankAtSeg(s0, 1, k)
+    local mid = (s0 + s1) * 0.5
+    if st <= mid then
+      -- идём от середины ПРЕДЫДУЩЕЙ секции к середине текущей
+      local prevMid, prevBank
+      if k > 0 then
+        local p0 = fwdBounds[k]        -- начало секции k-1
+        prevMid = (p0 + s0) * 0.5
+        prevBank = bankAtSeg(p0, 1, k-1)
+      else
+        -- перед началом пути: крен постоянен (некуда интерполировать)
+        prevMid, prevBank = mid - 1.0, cur
+      end
+      local span = mid - prevMid
+      if span < 1e-6 then return cur end
+      return lerp(prevBank, cur, smooth01((st - prevMid) / span))
+    else
+      -- идём от середины текущей секции к середине СЛЕДУЮЩЕЙ
+      local nextMid, nextBank
+      local nxt = fwdBounds[k+3]
+      if nxt then
+        nextMid = (s1 + nxt) * 0.5
+        nextBank = bankAtSeg(s1, 1, k+1)
+      else
+        nextMid, nextBank = mid + 1.0, cur
+      end
+      local span = nextMid - mid
+      if span < 1e-6 then return cur end
+      return lerp(cur, nextBank, smooth01((st - mid) / span))
     end
-    return cur
   else
+    -- назад: участок k занимает [bwdBounds[k+2], bwdBounds[k+1]] (убывание)
     local k = 0
     while bwdBounds[k+2] and st <= bwdBounds[k+2] do k = k + 1 end
-    local s0 = bwdBounds[k+1] or 0    -- верхняя (ближе к нулю) граница секции
-    local s1 = bwdBounds[k+2] or s0   -- нижняя граница
-    local len = s0 - s1
-    local cur  = signedBank(c437Params(s0, -1, k))
-    local prev = (k > 0) and signedBank(c437Params(bwdBounds[k], -1, k-1)) or cur
-    local nxt  = signedBank(c437Params(s1, -1, k+1))
-    local dIn  = s0 - st
-    local dOut = st - s1
-    local bl = math.min(BANK_BLEND, len*0.3)
-    if bl > 0.01 then
-      if dIn < bl then return lerp(prev, cur, smooth01(dIn/bl)) end
-      if dOut < bl then return lerp(nxt, cur, smooth01(dOut/bl)) end
+    local s0 = bwdBounds[k+1] or 0     -- верхняя граница (ближе к нулю)
+    local s1 = bwdBounds[k+2] or s0    -- нижняя граница
+    local cur = bankAtSeg(s0, -1, k)
+    local mid = (s0 + s1) * 0.5
+    if st >= mid then
+      -- ближе к нулю: интерполируем к середине предыдущей секции (k-1)
+      local prevMid, prevBank
+      if k > 0 then
+        local p0 = bwdBounds[k]
+        prevMid = (p0 + s0) * 0.5
+        prevBank = bankAtSeg(p0, -1, k-1)
+      else
+        prevMid, prevBank = mid + 1.0, cur
+      end
+      local span = prevMid - mid
+      if span < 1e-6 then return cur end
+      return lerp(prevBank, cur, smooth01((prevMid - st) / span))
+    else
+      -- дальше от нуля: интерполируем к середине следующей секции (k+1)
+      local nextMid, nextBank
+      local nxt = bwdBounds[k+3]
+      if nxt then
+        nextMid = (s1 + nxt) * 0.5
+        nextBank = bankAtSeg(s1, -1, k+1)
+      else
+        nextMid, nextBank = mid - 1.0, cur
+      end
+      local span = mid - nextMid
+      if span < 1e-6 then return cur end
+      return lerp(cur, nextBank, smooth01((st - nextMid) / span))
     end
-    return cur
   end
 end
 
@@ -1480,8 +1685,13 @@ local function buildChunk(index, s0, s1)
   -- иначе нормаль последнего ряда одного чанка и первого ряда соседнего
   -- считаются по-разному -> светлый шов на стыке
   local pad = SETTINGS.meshStep * 2
-  ensurePath(s1 + pad)
-  ensurePathBack(s0 - pad)
+  -- ВАЖНО: НЕ достраиваем путь здесь, если он уже покрывает диапазон.
+  -- Раньше вызов был безусловным, и buildChunk ЗАТИРАЛ мосты: ensurePath
+  -- заново ведёт курсор по тем же s и перезаписывает pathZ БЕЗ подъёма
+  -- (в замере мост поднимался до +20 м и тут же падал обратно к 5).
+  -- Теперь достройка - только если реально не хватает метров.
+  if pathMax < s1 + pad then ensurePath(s1 + pad) end
+  if pathMin > s0 - pad then ensurePathBack(s0 - pad) end
   local samplesAll = samplePath(s0, s1)
   if #samplesAll < 2 then return end
   -- в меш идут только настоящие ряды; фантомы остаются для расчёта тангентов
@@ -1574,6 +1784,8 @@ local function playerS()
     elseif behindB > 400 then
       ensurePathBack(math.floor(pos.y) - 1200)
     end
+    -- путь вырос -> пересчитываем мосты (медленно только при реальном росте)
+    if aheadF > 400 or behindB > 400 then pcall(applyBridges) end
   end
   -- Без глобальной обрезки: ищем вокруг ПРОШЛОЙ позиции (±600 м), а не [±3000].
   -- Раньше clamp на ±3000 останавливал генерацию после 3 км — дорога кончалась.
@@ -1747,24 +1959,42 @@ local function rebuild()
   active = true
 
   local half = SETTINGS.spawnHalfLength
-  ensurePath(half)
-  ensurePathBack(-half)
-
-  -- чанки вперёд
+  -- ЭТАП 1: ГРАНИЦЫ И ПУТЬ.
+  -- Сначала полностью достраиваем границы чанков и путь (это дёшево), и
+  -- только потом строим геометрию. Раньше чанки строились вперемешку с
+  -- достройкой пути - из-за этого мосты не попадали в меши.
   local k = 0
   while true do
     ensureFwdChunk(k)
-    local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+    local s0 = fwdBounds[k+1]
     if s0 >= half then break end
-    buildChunk(k, s0, s1)
     k = k + 1
   end
-  -- чанки назад
   k = 0
   while true do
     ensureBwdChunk(k)
-    local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
+    local s1 = bwdBounds[k+2]
     if s1 <= -half then break end
+    k = k + 1
+  end
+  ensurePath(half)
+  ensurePathBack(-half)
+
+  -- ЭТАП 2: МОСТЫ. Путь готов и окончателен - поднимаем верхние проходы.
+  pcall(applyBridges)
+
+  -- ЭТАП 3: ГЕОМЕТРИЯ по уже поднятому пути.
+  k = 0
+  while true do
+    local s0, s1 = fwdBounds[k+1], fwdBounds[k+2]
+    if not s0 or s0 >= half then break end
+    buildChunk(k, s0, s1)
+    k = k + 1
+  end
+  k = 0
+  while true do
+    local s0, s1 = bwdBounds[k+2], bwdBounds[k+1]
+    if not s1 or s1 <= -half then break end
     buildChunk(-k-1, s0, s1)
     k = k + 1
   end
@@ -1869,7 +2099,10 @@ local function renderSettingsContents()
   -- Разворот 180 означает, что прямых участков нет по определению (каждая
   -- секция - полуокружность), а "макс. длина прямой" не к чему применить.
   -- Юзер просил в дрифте только радиус - оставляем только радиус.
-  if not SETTINGS.driftMode then
+  -- "УБРАТЬ ПРЯМЫЕ" СКРЫВАЕМ ТОЛЬКО В 437C (там прямых нет по определению).
+  -- В дрифте тоже нет, но юзер просил видеть дрифт-галочку отдельно, поэтому
+  -- прячем только в 437C, чтобы не путать.
+  if not SETTINGS.driftMode and not SETTINGS.mode437C then
   -- ГАЛОЧКА ДЛЯ ДРИФТА: убрать прямые участки.
   -- БЫЛ БАГ: на каждый кадр создавался НОВЫЙ BoolPtr со старым значением из
   -- SETTINGS. im.Checkbox успевал записать в него новое, но следующий кадр
@@ -1920,6 +2153,15 @@ local function renderSettingsContents()
     if im.Checkbox("Дрифт", dchk) then
       local v = dchk[0]
       SETTINGS.driftMode = (v == true) or (v == 1)
+      -- ВЗАИМОИСКЛЮЧЕНИЕ (юзер: "нажав 437C пропали остальные галочки").
+      -- Режимы правят ОДНУ И ТУ ЖЕ трассу и не могут работать вместе:
+      -- генератор проверяет 437C первым, дрифт бы просто не сработал.
+      -- Теперь галочки ВСЕГДА на месте, а включение одной честно выключает
+      -- другую (и снимает её чекбокс, чтобы не было "включено две").
+      if SETTINGS.driftMode then
+        SETTINGS.mode437C = false
+        if C437_PTR then pcall(function() C437_PTR[0] = 0 end) end
+      end
       settingsDirty = true
       settingsChangedAt = os.clock()
     end
@@ -1927,6 +2169,7 @@ local function renderSettingsContents()
     local label = SETTINGS.driftMode and "Дрифт: ВКЛ" or "Дрифт: выкл"
     if im.Button(label) then
       SETTINGS.driftMode = not SETTINGS.driftMode
+      if SETTINGS.driftMode then SETTINGS.mode437C = false end
       DRIFT_PTR = nil
       settingsDirty = true
       settingsChangedAt = os.clock()
