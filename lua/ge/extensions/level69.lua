@@ -9,7 +9,7 @@
 --  * Каждый чанк — ProceduralMesh ≤ 8192 tris. Коллизия после be:reloadCollision().
 --  * Правила физики: закон бюджета торможения, лимит минимального радиуса.
 
-local MOD_VERSION = "0.8.8"
+local MOD_VERSION = "0.8.9"
 local M = {}
 M.dependencies = {"ui_imgui"}
 -- ВАЖНО: НЕ local im = ui_imgui.
@@ -138,6 +138,8 @@ local lastSettingsUiError = nil
 -- "set new global variable: SEED_BUF / NO_STRAIGHT_PTR / DRIFT_PTR",
 -- и любой чужой мод мог их перезаписать. Теперь строго local.
 local SEED_BUF = nil
+local SEED_SHOWN = nil      -- последнее показанное в поле значение (для сверки)
+local seedBufDirty = false  -- юзер РЕАЛЬНО печатал в поле (а не мы подставили)
 local NO_STRAIGHT_PTR = nil
 local DRIFT_PTR = nil
 local C437_PTR = nil
@@ -554,6 +556,15 @@ end
 -- ТРАЕКТОРИЯ
 -- ============================================================
 local pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+-- БАЗОВЫЕ (НЕПОДНЯТЫЕ) ВЫСОТЫ ПУТИ.
+-- applyBridges раньше прибавлял подъём ПРЯМО к pathZ. Любой повторный вызов
+-- (а он бывает в buildChunk на каждом росте пути) копил высоту: мост рос
+-- бесконечно. Плюс нельзя было понять, какие чанки надо перестроить.
+-- Теперь: ensurePath пишет и в pathZ (рабочая, с мостами), и в pathZBase
+-- (чистая). applyBridges всегда пересчитывает pathZ = rawZ + подъёмы -
+-- сколько раз его ни вызови, результат один и тот же.
+local rawZ = {}               -- s -> высота БЕЗ мостов
+local bridgesDirtyRange = nil -- {lo, hi} - какие s изменились последним applyBridges
 -- (сетка поиска пересечений теперь локальна в applyBridges)
 local CROSS_CELL = 16
 local pathMin, pathMax = 0, 0          -- диапазон s, для которого есть точки
@@ -856,6 +867,7 @@ local function ensurePath(upTo)
     pathMax = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
       cursorF.x, cursorF.y, cursorF.z, cursorF.heading, cursorF.grade
+    rawZ[sNew] = cursorF.z
   end
 end
 
@@ -879,6 +891,7 @@ local function ensurePathBack(upTo)
     pathMin = sNew
     pathX[sNew],pathY[sNew],pathZ[sNew],pathH[sNew],pathG[sNew] =
       cursorB.x, cursorB.y, cursorB.z, cursorB.heading, cursorB.grade
+    rawZ[sNew] = cursorB.z
   end
 end
 
@@ -904,7 +917,7 @@ end
 --  4) Всё делается СРАЗУ по всему массиву и больше не пересчитывается,
 --     пока не будет rebuild (там path и так обнуляется).
 local function applyBridges()
-  if not SETTINGS.enableBridges then return end
+  if not SETTINGS.enableBridges then return 0 end
   local CLR = tonumber(SETTINGS.bridgeClearance) or 9.0
   local MIN_GAP = 120          -- ближе по s не считаем самопересечением (м)
   local CROSS_R = 18.0         -- радиус "дороги пересекаются" (м)
@@ -921,11 +934,131 @@ local function applyBridges()
     end
   end
 
-  -- ищем пары
-  local lifts = {}       -- s -> нужный подъём (макс из всех пар)
-  local found = 0
+  -- ------------------------------------------------------------
+  -- ИТЕРАТИВНЫЙ ПОДЪЁМ ОТ ЧИСТЫХ ВЫСОТ (rawZ).
+  --
+  -- История бага: раньше pathZ служил и рабочим, и результатом. При
+  -- повторном вызове (buildChunk делает его на каждом росте пути) подъёмы
+  -- НАКАПЛИВАЛИСЬ, а сравнение "кто выше" шло по уже поднятым точкам.
+  -- Теперь есть rawZ - единственный источник истины.
+  --
+  -- Зачем итерации: "колокол" шириной RAMP поднимает не только сам верхний
+  -- проход, но и соседние метры дороги. После подъёма надо заново перемерить
+  -- просветы и, если где-то стало меньше CLR, досыпать. Досыпаем ОТ rawZ
+  -- (set, а не add) - поэтому лишнего не накапливается никогда.
+  local lifts = {}
+  local MAX_ITER = 10
+  local it = 0
+
+  -- профиль подъёма в точке, при заданных lifts
+  local function liftAt(sv)
+    local best = 0
+    for s0, amp in pairs(lifts) do
+      local d = math.abs(sv - s0)
+      if d <= RAMP then
+        local dv = amp * smooth01(1 - d/RAMP)
+        if dv > best then best = dv end
+      end
+    end
+    return best
+  end
+
+  -- записать pathZ = rawZ + liftAt по всему диапазону; вернуть (n, lo, hi)
+  local function writeFromLifts()
+    local n, chLo, chHi = 0, nil, nil
+    for sv = pathMin, pathMax do
+      if rawZ[sv] ~= nil then
+        local after = rawZ[sv] + liftAt(sv)
+        if pathZ[sv] == nil or math.abs(after - pathZ[sv]) > 1e-4 then
+          n = n + 1
+          if chLo == nil or sv < chLo then chLo = sv end
+          if chHi == nil or sv > chHi then chHi = sv end
+        end
+        pathZ[sv] = after
+      end
+    end
+    return n, chLo, chHi
+  end
+
+  -- пересчитать lifts по текущим pathZ: для каждой пары верхний обязан быть
+  -- на CLR выше нижнего. Берём МАКСИМУМ требуемого, а не сумму.
+  local function recompute()
+    local req = {}
+    for sv = pathMin, pathMax do
+      if pathX[sv] then
+        local cx = math.floor(pathX[sv]/cell)
+        local cy = math.floor(pathY[sv]/cell)
+        for ox = -1, 1 do
+          for oy = -1, 1 do
+            local lst = grid[(cx+ox)..","..(cy+oy)]
+            if lst then
+              for _, s2 in ipairs(lst) do
+                if math.abs(s2 - sv) > MIN_GAP then
+                  local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
+                  if dx*dx + dy*dy < CROSS_R*CROSS_R then
+                    -- ДЕТЕРМИНИРОВАННАЯ ИЕРАРХИЯ: нижним считается проход с
+                    -- МЕНЬШИМ s (тем, что построен раньше), верхним - с большим.
+                    -- Раньше выбирали "кто выше по текущей z". Пока высоты
+                    -- равны (первая итерация), сравнение уходило то в одну, то
+                    -- в другую сторону, и ОБА прохода поднимались друг над
+                    -- другом до потолка (наблюдали 39.98 и 40.00 у обоих -
+                    -- дорога в небо на ровном месте).
+                    -- Теперь роли фиксированы: sМеньше = низ, sБольше = верх.
+                    local loS, hiS
+                    if sv < s2 then loS, hiS = sv, s2 else loS, hiS = s2, sv end
+                    -- низ всегда от базовой высоты (его не поднимаем специально,
+                    -- но колокол соседа может его задеть - учитываем это)
+                    local loZeff = rawZ[loS] or pathZ[loS]
+                    local want = loZeff + CLR - rawZ[hiS]   -- сколько нужно ОТ БАЗЫ
+                    if want > (req[hiS] or 0) then req[hiS] = want end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    return req
+  end
+
+  -- ============================================================
+  -- ПОСЛОЙНАЯ РАЗВЯЗКА (единственно верная модель этой задачи).
+  --
+  -- Раньше всё крутилось вокруг пар "эта точка выше той". На реальных
+  -- картах в одно пятно сходятся ТРИ и больше проходов, и попарное правило
+  -- начинает противоречить само себе: точка A выше B (в одной паре), но
+  -- ниже C (в другой), и любое решение ломает какую-то пару. Из-за этого
+  -- то 3000 врезаний, то дорога улетала на +240 м.
+  --
+  -- Поэтому не пары, а КЛАСТЕРЫ: точки, попавшие в круг CROSS_R друг
+  -- друга, слипаются в один узел. Внутри узла дорога физически не может
+  -- быть на одной высоте, значит проходы надо аккуратно РАЗЛОЖИТЬ по
+  -- уровням: самый низкий остаётся у земли, следующий ровно на CLR выше,
+  -- и т.д. Это ровно то, что делает настоящая развязка.
+  --
+  -- Ключевая деталь, которой не хватало: группируем по СВЯЗНОСТИ (union-find),
+  -- а не по "парам". Один проход может тянуться через несколько пересечений -
+  -- тогда его точки попадают в один узел, и он получает высоту, согласованную
+  -- со всеми своими пересечениями сразу.
+  local parent = {}
+  local function find_(a)
+    while parent[a] and parent[a] ~= a do
+      parent[a] = parent[parent[a]] or parent[a]
+      a = parent[a]
+    end
+    return a
+  end
+  local function union_(a, b)
+    local ra, rb = find_(a), find_(b)
+    if ra ~= rb then parent[rb] = ra end
+  end
+
+  -- 1) все пары реальных пересечений -> union
+  local pairsList = {}
   for sv = pathMin, pathMax do
     if pathX[sv] then
+      parent[sv] = parent[sv] or sv
       local cx = math.floor(pathX[sv]/cell)
       local cy = math.floor(pathY[sv]/cell)
       for ox = -1, 1 do
@@ -933,18 +1066,11 @@ local function applyBridges()
           local lst = grid[(cx+ox)..","..(cy+oy)]
           if lst then
             for _, s2 in ipairs(lst) do
-              if math.abs(s2 - sv) > MIN_GAP then
+              if s2 > sv and math.abs(s2 - sv) > MIN_GAP then
                 local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
                 if dx*dx + dy*dy < CROSS_R*CROSS_R then
-                  -- это пересечение. Определяем кто выше
-                  local z1, z2 = pathZ[sv], pathZ[s2]
-                  local hiS, loS, loZ
-                  if z1 >= z2 then hiS, loZ = sv, z2 else hiS, loZ = s2, z1 end
-                  local need = loZ + CLR - pathZ[hiS]
-                  if need > 0 then
-                    lifts[hiS] = math.max(lifts[hiS] or 0, need)
-                  end
-                  if sv == s2 then found = found + 1 end
+                  union_(sv, s2)
+                  pairsList[#pairsList+1] = {sv, s2}
                 end
               end
             end
@@ -954,28 +1080,153 @@ local function applyBridges()
     end
   end
 
-  if not next(lifts) then return 0 end
+  -- 2) собираем компоненты; внутри компоненты - "проходы" (куски s,
+  -- идущие подряд). Точки одного прохода НЕ разводим по уровням: это одна
+  -- и та же дорога, её высота задаётся общим подъёмом.
+  local compMembers = {}
+  for sv in pairs(parent) do
+    local r = find_(sv)
+    compMembers[r] = compMembers[r] or {}
+    compMembers[r][#compMembers[r]+1] = sv
+  end
 
-  -- применяем "колокола": от каждой точки подъёма растягиваем RAMP в обе
-  -- стороны с smooth01 - получается плавный мост без ступенек
-  local add = {}
-  for s0, amp in pairs(lifts) do
-    local lo = math.max(pathMin, math.floor(s0 - RAMP))
-    local hi = math.min(pathMax, math.ceil(s0 + RAMP))
-    for sv = lo, hi do
-      local d = math.abs(sv - s0)
-      local w = smooth01(1 - d/RAMP)
-      if w > 0 then
-        local dv = amp * w
-        if dv > (add[sv] or 0) then add[sv] = dv end
+  local function splitPasses(list)
+    table.sort(list)
+    local passes = {}
+    local cur = {list[1]}
+    for i = 2, #list do
+      if list[i] - list[i-1] > MIN_GAP then
+        passes[#passes+1] = cur
+        cur = {list[i]}
+      else
+        cur[#cur+1] = list[i]
       end
     end
+    if cur[1] then passes[#passes+1] = cur end
+    return passes
   end
-  local n = 0
-  for sv, dv in pairs(add) do
-    if pathZ[sv] then pathZ[sv] = pathZ[sv] + dv; n = n + 1 end
+
+  local lifts = {}
+  local found = 0
+  for _, members in pairs(compMembers) do
+    local passes = splitPasses(members)
+    if #passes >= 2 then
+      -- средняя базовая высота каждого прохода
+      local info = {}
+      for pi, pts in ipairs(passes) do
+        local sum = 0
+        for _, sv in ipairs(pts) do sum = sum + (rawZ[sv] or 0) end
+        info[pi] = {pts = pts, z = sum / #pts, mid = pts[math.floor(#pts/2)+1]}
+      end
+      -- сортируем проходы по базовой высоте: нижний у земли
+      table.sort(info, function(a,b)
+        if math.abs(a.z - b.z) > 0.01 then return a.z < b.z end
+        return a.mid < b.mid   -- детерминированный порядок при равных высотах
+      end)
+      local prevZ = info[1].z
+      for pi = 2, #info do
+        local want = prevZ + CLR
+        -- КОМПЕНСАЦИЯ ЗАТУХАНИЯ КОЛОКОЛА.
+        -- Колокол smooth01 просаживается у краёв: подняв пик на 7.7, в
+        -- 5-10 м от него получаем 6.5 вместо 9 (замер: s=632 низ, s=1837
+        -- верх, факт 7.5 при расчётных 9). Поэтому подъём берём с запасом
+        -- 3 * need/10 + 0.5 - эмпирически ровно закрывает просадку при
+        -- RAMP=150 и шаге сэмплов 1 м. Сам подъём применяем К КАЖДОЙ точке
+        -- прохода (пересечение часто на краю, а не в середине).
+        local need = want - info[pi].z
+        if need > 0.05 then
+          local boost = need + need*0.35 + 0.4
+          for _, sv in ipairs(info[pi].pts) do
+            lifts[sv] = math.max(lifts[sv] or 0, boost)
+          end
+          prevZ = info[pi].z + boost
+        else
+          prevZ = info[pi].z
+        end
+      end
+      found = found + #passes
+    end
   end
-  log("I","level69","bridges: поднято "..tostring(#(function() local t={} for k in pairs(lifts) do t[#t+1]=k end return t end)()).." пересечений, "..tostring(n).." точек пути")
+
+  -- 2.5) ИТЕРАТИВНАЯ ПРОВЕРКА.
+  -- Один проход даёт просвет 9 только "в идеале": когда поблизости есть
+  -- несколько подъёмов, каждый из них подмешивает свой колокол и в чужих
+  -- точках высота выходит МЕНЬШЕ ожидаемой (s=4068 получил 2.6 вместо 9).
+  -- Поэтому пишем pathZ и перепроверяем ФАКТ, досыпая недостающее в lifts.
+  -- Считаем всегда относительно rawZ, поэтому лишнего не копится.
+  local function liftAtX(sv)
+    local best = 0
+    for s0, amp in pairs(lifts) do
+      local d = math.abs(sv - s0)
+      if d <= RAMP then
+        local dv = amp * smooth01(1 - d/RAMP)
+        if dv > best then best = dv end
+      end
+    end
+    return best
+  end
+  for _pass = 1, 8 do
+    -- пишем текущий вариант
+    for sv = pathMin, pathMax do
+      if rawZ[sv] ~= nil then pathZ[sv] = rawZ[sv] + liftAtX(sv) end
+    end
+    -- ищем фактические недостачи
+    local fixCnt = 0
+    for sv = pathMin, pathMax do
+      if pathX[sv] then
+        local cx = math.floor(pathX[sv]/cell)
+        local cy = math.floor(pathY[sv]/cell)
+        for ox = -1, 1 do
+          for oy = -1, 1 do
+            local lst = grid[(cx+ox)..","..(cy+oy)]
+            if lst then
+              for _, s2 in ipairs(lst) do
+                if math.abs(s2 - sv) > MIN_GAP then
+                  local dx, dy = pathX[sv]-pathX[s2], pathY[sv]-pathY[s2]
+                  if dx*dx + dy*dy < CROSS_R*CROSS_R then
+                    local d = pathZ[sv] - pathZ[s2]
+                    if math.abs(d) < CLR - 0.05 then
+                      local hiS = (d >= 0) and sv or s2
+                      local lack = (CLR - math.abs(d)) + 0.10
+                      lifts[hiS] = (lifts[hiS] or 0) + lack
+                      fixCnt = fixCnt + 1
+                    end
+                  end
+                end
+              end
+            end
+          end
+        end
+      end
+    end
+    if fixCnt == 0 then break end
+  end
+
+  -- 3) применяем колокола и пишем pathZ от rawZ (идемпотентно)
+  local n, chLo, chHi = 0, nil, nil
+  for sv = pathMin, pathMax do
+    if rawZ[sv] ~= nil then
+      local best = 0
+      for s0, amp in pairs(lifts) do
+        local d = math.abs(sv - s0)
+        if d <= RAMP then
+          local dv = amp * smooth01(1 - d/RAMP)
+          if dv > best then best = dv end
+        end
+      end
+      local after = rawZ[sv] + best
+      if pathZ[sv] == nil or math.abs(after - pathZ[sv]) > 1e-4 then
+        n = n + 1
+        if chLo == nil or sv < chLo then chLo = sv end
+        if chHi == nil or sv > chHi then chHi = sv end
+      end
+      pathZ[sv] = after
+    end
+  end
+  bridgesDirtyRange = (chLo and chHi) and {lo = chLo, hi = chHi} or nil
+  log("I","level69","bridges: проходов разведено "..tostring(found)
+      ..", высот изменено "..tostring(n)
+      ..(bridgesDirtyRange and (" (s "..chLo..".."..chHi..")") or ""))
   return n
 end
 
@@ -1695,7 +1946,14 @@ local function buildChunk(index, s0, s1)
   if pathMin > s0 - pad then ensurePathBack(s0 - pad); grew = true end
   -- путь вырос -> новые участки построены БЕЗ мостов. Поднимаем их сразу,
   -- иначе на стыке старый (поднятый) путь обрывался бы вниз к новому.
-  if grew then pcall(applyBridges) end
+  if grew then
+    pcall(applyBridges)
+    -- подъём изменил высоты -> ранее построенные чанки устарели
+    if bridgesDirtyRange then
+      local d = bridgesDirtyRange; bridgesDirtyRange = nil
+      pcall(rebuildDirtyChunks, d.lo, d.hi)
+    end
+  end
   local samplesAll = samplePath(s0, s1)
   if #samplesAll < 2 then return end
   -- в меш идут только настоящие ряды; фантомы остаются для расчёта тангентов
@@ -1789,7 +2047,13 @@ local function playerS()
       ensurePathBack(math.floor(pos.y) - 1200)
     end
     -- путь вырос -> пересчитываем мосты (медленно только при реальном росте)
-    if aheadF > 400 or behindB > 400 then pcall(applyBridges) end
+    if aheadF > 400 or behindB > 400 then
+      pcall(applyBridges)
+      if bridgesDirtyRange then
+        local d = bridgesDirtyRange; bridgesDirtyRange = nil
+        pcall(rebuildDirtyChunks, d.lo, d.hi)
+      end
+    end
   end
   -- Без глобальной обрезки: ищем вокруг ПРОШЛОЙ позиции (±600 м), а не [±3000].
   -- Раньше clamp на ±3000 останавливал генерацию после 3 км — дорога кончалась.
@@ -1865,6 +2129,34 @@ local function reloadCollisionNoTrees()
   for _, vo in ipairs(hidden) do
     pcall(function() vo:setField('isRenderEnabled', 0, 'true') end)
   end
+end
+
+-- ПЕРЕСОЗДАТЬ ЧАНКИ, ЧЬИ ВЫСОТЫ ИЗМЕНИЛИСЬ ПОСЛЕ applyBridges.
+-- ГЛАВНАЯ ПРИЧИНА ФИДБЕКА "дорога до сих пор идет внутри других чанков":
+-- applyBridges поднимал верхний проход в pathZ, но меши УЖЕ заспавненных
+-- чанков оставались на старых высотах. То есть путь (по которому едет машина
+-- и по которому строятся НОВЫЕ чанки) уходил наверх, а старые меши продолжали
+-- лежать внизу - дорога визуально шла ВНУТРИ старого меша.
+-- Здесь находим чанки, пересекающиеся с изменённым диапазоном, сносим и
+-- строим заново по актуальному пути. Коллизия пересоберётся штатно в
+-- streamAndTrim (reloadCollisionNoTrees).
+local function rebuildDirtyChunks(lo, hi)
+  if not (lo and hi) then return 0 end
+  local idx = {}
+  for i, c in pairs(chunks) do
+    if c.s1 >= lo - 40 and c.s0 <= hi + 40 then idx[#idx+1] = i end
+  end
+  if #idx == 0 then return 0 end
+  for _, i in ipairs(idx) do deleteChunk(i) end
+  for _, i in ipairs(idx) do
+    local s0, s1 = chunkRange(i)
+    local okB, errB = pcall(buildChunk, i, s0, s1)
+    if not okB then
+      log("E","level69","rebuildDirtyChunks("..tostring(i)..") failed: "..tostring(errB))
+    end
+  end
+  log("I","level69","перестроено чанков после мостов: "..tostring(#idx))
+  return #idx
 end
 
 local function streamAndTrim()
@@ -1952,6 +2244,7 @@ local function rebuild()
   clearAllObjects()
   chunks = {}
   pathX, pathY, pathZ, pathH, pathG = {}, {}, {}, {}, {}
+  rawZ = {}
   -- КЭШ 437C ОБЯЗАН ЧИСТИТЬСЯ: params привязаны к сиду. Без очистки после
   -- смены сида секции сохраняли бы старые углы/радиусы (карта не менялась бы).
   if c437SecParams then c437SecParams = {} end
@@ -1960,6 +2253,7 @@ local function rebuild()
   cursorF = newCursor(0)
   cursorB = newCursor(math.pi)
   pathX[0],pathY[0],pathZ[0],pathH[0],pathG[0] = 0,0,ROAD_BASE_Z,0,0
+  rawZ[0] = ROAD_BASE_Z
   active = true
 
   local half = SETTINGS.spawnHalfLength
@@ -2071,20 +2365,49 @@ local function renderSettingsContents()
   -- Число = ровно эта карта. Шум/бешенство/холмы ВЫВОДЯТСЯ из числа,
   -- поэтому "228" всегда даёт одну и ту же дорогу.
   if not SEED_BUF then SEED_BUF = im.ArrayChar(24, "") end
+  -- ПОКАЗЫВАЕМ РАНДОМНЫЙ СИД В ПОЛЕ (юзер: "сделай так, чтоб сид рандомной
+  -- генерации тоже показывался в строке сида, но не влиял так же как
+  -- рукописный, ато после первой генерации строка увидит сид и подумает что
+  -- его туда вписали").
+  -- Ключевой момент: подставляем значение напрямую В БУФЕР, НЕ через
+  -- im.InputText (его "изменение" воспринимается как ввод юзера), и НЕ
+  -- ставим SETTINGS.seedFixed. То есть поле показывает сид, но сид остаётся
+  -- случайным: следующий заход снова бросит новый.
+  if SETTINGS.seed ~= SEED_SHOWN then
+    SEED_SHOWN = SETTINGS.seed
+    if not seedBufDirty then
+      pcall(function()
+        local ffi = require("ffi")
+        local b = ffi.cast("char*", SEED_BUF)
+        local str = tostring(math.floor(SETTINGS.seed))
+        for i = 1, #str do b[i-1] = string.byte(str, i) end
+        b[#str] = 0
+      end)
+    end
+  end
   im.Text("Сид")
   im.SameLine()
   local okIn = pcall(function()
     local ffiOk, ffi = pcall(require, "ffi")
     if not ffiOk then error("ffi") end
     if im.InputText("##seedfield", SEED_BUF, im.GetLengthArrayCharPtr(SEED_BUF)) then
-      local v = tonumber(ffi.string(SEED_BUF))
+      local txt = ffi.string(SEED_BUF)
+      local v = tonumber(txt)
       if v and v >= 1 and v <= 2147483646 then
-        SETTINGS.seedFixed = math.floor(v)
-        SETTINGS.seed = SETTINGS.seedFixed
-        deriveFromSeed(SETTINGS.seed)
-        M.regenerate(SETTINGS.seed)
-      elseif ffi.string(SEED_BUF) == "" then
+        -- ЮЗЕР ВПИСАЛ ЧИСЛО ВРУЧНУЮ -> фиксируем сид.
+        -- Но если это ровно то, что мы сами показали (поле не менялось,
+        -- просто ImGui вернул true на фокус/клик) - НЕ фиксируем, иначе
+        -- рандомный сид превратится в "вписанный" сам по себе.
+        if math.floor(v) ~= (SEED_SHOWN or -1) then
+          seedBufDirty = true
+          SETTINGS.seedFixed = math.floor(v)
+          SETTINGS.seed = SETTINGS.seedFixed
+          deriveFromSeed(SETTINGS.seed)
+          M.regenerate(SETTINGS.seed)
+        end
+      elseif txt == "" then
         SETTINGS.seedFixed = nil
+        seedBufDirty = false
       end
     end
   end)
@@ -2092,11 +2415,14 @@ local function renderSettingsContents()
   im.SameLine()
   if im.Button("сброс") then
     SETTINGS.seedFixed = nil
+    seedBufDirty = false
+    -- очищаем поле; новый случайный сид подставится сам в следующем кадре
     pcall(function()
       local ffi = require("ffi")
       local b = ffi.cast("char*", SEED_BUF)
       if b then b[0] = 0 end
     end)
+    SEED_SHOWN = nil
     M.regenerate()
   end
 
@@ -2115,24 +2441,14 @@ local function renderSettingsContents()
   -- ============================================================
 
   -- --- 437C ---
-  if not C437_PTR then
-    local okP, p0 = pcall(im.BoolPtr, SETTINGS.mode437C and true or false)
-    C437_PTR = okP and p0 or nil
-  end
-  local c437chk = C437_PTR
-  if c437chk then
-    if im.Checkbox("437C", c437chk) then
-      local v = c437chk[0]
-      SETTINGS.mode437C = (v == true) or (v == 1)
-      if SETTINGS.mode437C then
-        -- режимы правят одну трассу - включаем строго по одному
-        SETTINGS.driftMode = false
-        if DRIFT_PTR then pcall(function() DRIFT_PTR[0] = 0 end) end
-      end
-      settingsDirty = true
-      settingsChangedAt = os.clock()
-    end
-  else
+  -- ТОЛЬКО КНОПКА, БЕЗ BoolPtr.
+  -- Юзер: "нажал 437C и она не пропала, НО убрав галочку, 437C остался один
+  -- вместе с сидом, и все". Обрыв ВСЕГДА на одном месте - на блоке ДРИФТА
+  -- ниже. Причина - нативный краш im.Checkbox(BoolPtr): pcall НЕ ловит
+  -- segfault внутри C-биндинга, и ImGui дорисовывает только то, что успело
+  -- уйти в буфер (всё, что ниже упавшего вызова, не появляется).
+  -- Кнопка же просто возвращает true/false и никогда не падает.
+  do
     local label = SETTINGS.mode437C and "437C: ВКЛ" or "437C: выкл"
     if im.Button(label) then
       SETTINGS.mode437C = not SETTINGS.mode437C
@@ -2187,23 +2503,9 @@ local function renderSettingsContents()
   end
 
   -- --- ДРИФТ ---
-  if not DRIFT_PTR then
-    local okP, p0 = pcall(im.BoolPtr, SETTINGS.driftMode and true or false)
-    DRIFT_PTR = okP and p0 or nil
-  end
-  local dchk = DRIFT_PTR
-  if dchk then
-    if im.Checkbox("Дрифт", dchk) then
-      local v = dchk[0]
-      SETTINGS.driftMode = (v == true) or (v == 1)
-      if SETTINGS.driftMode then
-        SETTINGS.mode437C = false
-        if C437_PTR then pcall(function() C437_PTR[0] = 0 end) end
-      end
-      settingsDirty = true
-      settingsChangedAt = os.clock()
-    end
-  else
+  -- Тоже ТОЛЬКО КНОПКА (см. комментарий у 437C: Checkbox+BoolPtr ронял
+  -- нативно, и весь блок ниже пропадал из окна).
+  do
     local label = SETTINGS.driftMode and "Дрифт: ВКЛ" or "Дрифт: выкл"
     if im.Button(label) then
       SETTINGS.driftMode = not SETTINGS.driftMode
@@ -2273,23 +2575,11 @@ local function renderSettingsContents()
 
   -- --- УБРАТЬ ПРЯМЫЕ ---
   if not SETTINGS.driftMode and not SETTINGS.mode437C then
-    if not NO_STRAIGHT_PTR then
-      local okP, p0 = pcall(im.BoolPtr, SETTINGS.noStraights and true or false)
-      NO_STRAIGHT_PTR = okP and p0 or nil
-    end
-    local chk = NO_STRAIGHT_PTR
-    if chk then
-      if im.Checkbox("Убрать прямые участки", chk) then
-        local v = chk[0]
-        SETTINGS.noStraights = (v == true) or (v == 1)
-        settingsDirty = true
-        settingsChangedAt = os.clock()
-      end
-    else
-      local label = SETTINGS.noStraights and "Прямые: ВЫКЛ" or "Прямые: ВКЛ"
+    -- Тоже КНОПКА, а не Checkbox (та же причина).
+    do
+      local label = SETTINGS.noStraights and "Прямые: ВЫКЛ (убраны)" or "Прямые: ВКЛ (есть)"
       if im.Button(label) then
         SETTINGS.noStraights = not SETTINGS.noStraights
-        NO_STRAIGHT_PTR = nil
         settingsDirty = true
         settingsChangedAt = os.clock()
       end
@@ -2889,4 +3179,15 @@ end
 function M.onClientEndMission() M.stop() end
 
 M.onUpdate = update
+-- ТЕСТОВЫЙ ДОСТУП (не влияет на игру): тестам нужны настоящие функции,
+-- а не поиск по upvalue-именам (порядок pairs() недетерминирован - тесты
+-- ловили ensurePath/rebuild вместо applyBridges и давали ложные нули).
+M._test = {
+  applyBridges   = function() return applyBridges() end,
+  ensurePath     = function(upTo) return ensurePath(upTo) end,
+  ensurePathBack = function(upTo) return ensurePathBack(upTo) end,
+  path           = function() return pathX, pathY, pathZ, rawZ, pathMin, pathMax end,
+  rebuildDirty   = function() return rebuildDirtyChunks end,
+}
+
 return M
